@@ -19,6 +19,8 @@ src/core/settings.cpp
 src/core/version.cpp
 src/dc/net/utc_clock.cpp
 src/demo/catalog.cpp
+src/stream/rtp_packetizer.cpp
+src/stream/srtp_frame.cpp
 src/gfx/draw_list.cpp
 src/gfx/font.cpp
 src/gfx/triangulate.cpp

@@ -341,6 +341,17 @@ void draw_hang_up(gfx::DrawList &list, float cx, float cy, float s, Color color)
     list.rounded_rect({cx + s * 0.26f, cy - s * 0.04f, s * 0.24f, s * 0.24f}, s * 0.08f, color);
 }
 
+// A monitor with a small stand: the Go Live button.
+void draw_screen(gfx::DrawList &list, float cx, float cy, float s, Color color)
+{
+    const float w = s * 0.9f;
+    const float h = s * 0.62f;
+    list.bordered_rect({cx - w * 0.5f, cy - h * 0.62f, w, h}, s * 0.1f, palette::clear, s * 0.09f,
+                       color);
+    list.line(cx, cy + h * 0.38f, cx, cy + h * 0.68f, s * 0.09f, color);
+    list.line(cx - w * 0.22f, cy + h * 0.68f, cx + w * 0.22f, cy + h * 0.68f, s * 0.09f, color);
+}
+
 // Call tiles take a soft colour per person, as Discord does without video.
 Color tile_color(const std::string &key)
 {
@@ -535,6 +546,12 @@ class Discord final : public app::Concept
         if (input.is_pressed(Action::jump_next) && !snap_.voice_channel_id.empty())
         {
             dc::Client::instance().set_voice_muted(!snap_.voice_muted);
+            feedback.play(audio::Cue::select);
+            return;
+        }
+        if (input.is_pressed(Action::jump_prev) && !snap_.voice_channel_id.empty())
+        {
+            dc::Client::instance().toggle_stream();
             feedback.play(audio::Cue::select);
             return;
         }
@@ -961,6 +978,9 @@ class Discord final : public app::Concept
         label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header, 700);
         const ui::Hint hints[] = {
             {ui::Button::r2, snap_.voice_muted ? T("Sesi Aç") : T("Sessize Al")},
+            {ui::Button::l2, status.stream         ? T("Yayını Durdur")
+                             : status.stream_armed ? T("Yayını Kapat")
+                                                   : T("Yayınla")},
             {ui::Button::triangle, T("Ayrıl")},
             {ui::Button::circle, T("Geri")},
         };
@@ -971,7 +991,7 @@ class Discord final : public app::Concept
         hint_layout.item_gap = 28;
         ui::GlyphStyle style = ui::GlyphStyle::dark();
         style.label = palette::muted;
-        ui::draw_hints(list, fonts, style, hints, 3, 1920 - 24, true, hint_layout);
+        ui::draw_hints(list, fonts, style, hints, 4, 1920 - 24, true, hint_layout);
 
         const std::vector<dc::VoiceUser> &people = call.voice_users;
         const int n = std::max(1, static_cast<int>(people.size()));
@@ -1035,16 +1055,32 @@ class Discord final : public app::Concept
             ui::text(list, fonts.regular, note, cx, cy - 64, 20, palette::muted,
                      gfx::Align::center);
         }
-        list.circle(cx - 56, cy, 36, snap_.voice_muted ? palette::white : Color::rgb(0x2b2d31));
-        draw_mic(list, cx - 56, cy, 30, snap_.voice_muted ? Color::rgb(0x2b2d31) : palette::white,
+        // Microphone, Go Live, leave. Go Live is white when off, green when
+        // armed for the next game, red while it is publishing.
+        list.circle(cx - 112, cy, 36, snap_.voice_muted ? palette::white : Color::rgb(0x2b2d31));
+        draw_mic(list, cx - 112, cy, 30, snap_.voice_muted ? Color::rgb(0x2b2d31) : palette::white,
                  snap_.voice_muted);
-        list.circle(cx + 56, cy, 36, palette::red);
-        draw_hang_up(list, cx + 56, cy + 2, 34, palette::white);
+        const Color stream_fill = status.stream         ? palette::red
+                                  : status.stream_armed ? palette::green
+                                                        : Color::rgb(0x2b2d31);
+        list.circle(cx, cy, 36, stream_fill);
+        draw_screen(list, cx, cy, 30,
+                    status.stream || status.stream_armed ? palette::white : palette::muted);
+        if (status.stream || status.stream_armed)
+        {
+            ui::text(list, fonts.semibold, status.stream ? T("CANLI") : T("Yayın hazır"), cx,
+                     cy - 50, 18, status.stream ? palette::red : palette::green,
+                     gfx::Align::center);
+        }
+        list.circle(cx + 112, cy, 36, palette::red);
+        draw_hang_up(list, cx + 112, cy + 2, 34, palette::white);
         const ui::GlyphStyle glyphs = ui::GlyphStyle::dark();
         ui::draw_button(list, fonts, glyphs, ui::Button::r2,
-                        cx - 56 - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
+                        cx - 112 - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
+        ui::draw_button(list, fonts, glyphs, ui::Button::l2,
+                        cx - ui::button_width(ui::Button::l2, 24) * 0.5f, cy + 58, 24);
         ui::draw_button(list, fonts, glyphs, ui::Button::triangle,
-                        cx + 56 - ui::button_width(ui::Button::triangle, 24) * 0.5f, cy + 58, 24);
+                        cx + 112 - ui::button_width(ui::Button::triangle, 24) * 0.5f, cy + 58, 24);
     }
 
     float chat_right() const

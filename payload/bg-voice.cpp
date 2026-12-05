@@ -13,6 +13,7 @@
 #include "dc/net/tls.hpp"
 #include "dc/presence_gateway.hpp"
 #include "platform/ps5/audio_out.hpp"
+#include "stream/stream_session.hpp"
 
 #include <ps5/kernel.h>
 
@@ -76,6 +77,12 @@ std::atomic<bool> g_audio_started{false};
 // The app holds this socket open and writes a byte every ten seconds. When it
 // goes away (closed for a game, or suspended) the daemon owns presence.
 std::atomic<int> g_link{-1};
+
+// The voice channel the app joined last. Go Live publishes to it when the app
+// is gone, so the target must outlive the JOIN command that named it.
+std::mutex g_voice_mu;
+voice::JoinInfo g_voice_info;
+bool g_voice_known = false;
 
 void link_reader(int fd) {
     // No heartbeat for 30 s means the app is gone (closed for a game) or
@@ -425,21 +432,34 @@ std::string handle(const std::string& line) {
     }
     if (parts[0] == "STATUS") {
         const auto st = voice::Engine::instance().status();
+        const auto live = dc::presence::stream_summary();
         std::ostringstream out;
         out << "OK phase=" << int(st.phase) << " audio=" << (g_audio ? 1 : 0)
             << " mic=" << (st.mic ? 1 : 0) << " pump=" << (g_pump.load() >= 0 ? 1 : 0)
-            << " presence=" << (presence_token().empty() ? 0 : 1);
+            << " presence=" << (presence_token().empty() ? 0 : 1)
+            << " stream=" << int(live.phase) << " stream_armed=" << (live.armed ? 1 : 0)
+            << " stream_viewers=" << live.viewers << " stream_fps=" << live.fps
+            << " stream_kbps=" << live.kbps << " stream_dave=" << (live.dave ? 1 : 0);
         if (!st.mic_error.empty()) {
             out << " mic_error=" << st.mic_error;
+        }
+        if (!live.error.empty()) {
+            out << " stream_error=" << live.error;
         }
         return out.str();
     }
     if (parts[0] == "LEAVE") {
+        dc::presence::request_stream(false);
+        dc::presence::set_stream_auto(false);
         voice::Engine::instance().stop();
         log_line("leave");
         return "OK";
     }
     if (parts[0] == "QUIT") {
+        // Stop the capture and UDP socket before exiting; the stream closes
+        // itself on Discord when the gateway session ends.
+        dc::presence::request_stream(false);
+        dc::stream::Session::instance().stop();
         // Close the audio ports before exiting. Killing this process while a
         // port is open wedges the system audio server.
         g_quit.store(true);
@@ -450,6 +470,43 @@ std::string handle(const std::string& line) {
         voice::Engine::instance().set_muted(parts[1] == "1");
         return "OK";
     }
+    if (parts[0] == "STREAM" && parts.size() >= 2) {
+        if (parts[1] == "START") {
+            dc::stream::Options options;
+            if (parts.size() >= 3 && parts[2] == "1080") {
+                options.width = 1920;
+                options.height = 1080;
+                options.bitrate = 12000000;
+            }
+            if (parts.size() >= 4 && parts[3] == "60") {
+                options.fps = 60;
+            }
+            {
+                // Go Live needs the channel the app joined.
+                std::lock_guard<std::mutex> hold(g_voice_mu);
+                if (!g_voice_known) {
+                    return "ERR no_voice";
+                }
+                dc::presence::set_stream_target(g_voice_info.server_id, g_voice_info.channel_id,
+                                                g_voice_info.session_id, g_voice_info.user_id);
+            }
+            dc::presence::set_stream_options(options);
+            dc::presence::request_stream(true);
+            log_line("stream start %ux%u@%u", options.width, options.height, options.fps);
+            return "OK";
+        }
+        if (parts[1] == "STOP") {
+            dc::presence::request_stream(false);
+            log_line("stream stop");
+            return "OK";
+        }
+        if (parts[1] == "AUTO" && parts.size() == 3) {
+            dc::presence::set_stream_auto(parts[2] == "1");
+            log_line("stream auto %s", parts[2].c_str());
+            return "OK";
+        }
+        return "ERR stream";
+    }
     if (parts[0] == "JOIN" && parts.size() == 8) {
         voice::JoinInfo info;
         info.endpoint = parts[1];
@@ -458,6 +515,13 @@ std::string handle(const std::string& line) {
         info.server_id = parts[4];
         info.channel_id = parts[5];
         info.user_id = parts[6];
+        {
+            std::lock_guard<std::mutex> hold(g_voice_mu);
+            g_voice_info = info;
+            g_voice_known = true;
+        }
+        dc::presence::set_stream_target(info.server_id, info.channel_id, info.session_id,
+                                        info.user_id);
         ensure_audio();
         voice::Engine::instance().start(info);
         voice::Engine::instance().set_muted(parts[7] == "1");

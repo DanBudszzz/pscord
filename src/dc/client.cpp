@@ -1160,6 +1160,20 @@ void Client::set_voice_muted(bool muted)
         });
 }
 
+void Client::toggle_stream()
+{
+    post(
+        []
+        {
+            if (!voice::bg::available())
+            {
+                return;
+            }
+            const voice::Status live = voice::bg::live(voice::Engine::instance().status());
+            voice::bg::set_stream_auto(!live.stream_armed, nullptr);
+        });
+}
+
 void Client::maybe_start_voice()
 {
     if (voice_channel_.empty() || voice_session_.empty() || voice_token_.empty() ||

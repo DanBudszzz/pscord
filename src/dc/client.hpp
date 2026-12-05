@@ -258,6 +258,9 @@ class Client
     void join_voice(const std::string &guild_id, const std::string &channel_id);
     void leave_voice();
     void set_voice_muted(bool muted);
+    // Arms Go Live: the daemon publishes the running game to the call until
+    // this is called again or the player leaves voice.
+    void toggle_stream();
     void logout();
     // Closes a stuck gateway wait and connects again (loading / failed screen).
     void retry_connect();

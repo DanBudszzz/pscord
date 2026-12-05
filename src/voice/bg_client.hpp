@@ -41,6 +41,10 @@ bool join(const JoinInfo &info, bool muted, std::string *error);
 bool leave(std::string *error);
 bool set_muted(bool muted, std::string *error);
 
+// Arm Go Live: the daemon publishes the running game to the call as soon as
+// one starts, and stops when the player leaves voice.
+bool set_stream_auto(bool on, std::string *error);
+
 // One-line STATUS reply from the daemon, or empty on failure.
 std::string status_line();
 

@@ -68,6 +68,9 @@ suspended when a game starts.
   have cleared.
 - The daemon opens its audio ports only when a call starts, so starting it for
   presence does not take the BGM port away from the home screen.
+- The same gateway connection carries Go Live's signalling once a game runs
+  (see `docs/BACKGROUND.md`). The daemon keeps the voice channel and session
+  the app last joined, so the stream survives the app being closed.
 
 Without elfldr (the payload loader), `bg-voice.elf` cannot start; presence
 then stays in the app exactly as before and stops when the app closes.

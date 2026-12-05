@@ -22,6 +22,7 @@ gateway session and reports the game once the app is gone
 | --- | --- | --- |
 | Game detection + activity payload | `src/dc/presence.cpp` | yes (shared by app and daemon) |
 | Presence-only gateway | `src/dc/presence_gateway.cpp` | yes (runs in the daemon) |
+| Go Live signalling, capture, RTP/SRTP/DAVE | `src/dc/presence_gateway.cpp`, `src/stream/` | yes (daemon-owned) |
 | User-token handoff and storage | `AUTH` in `payload/bg-voice.cpp` | yes (token persisted for the daemon) |
 | Voice media (Opus, DAVE, mic, mix) | `src/voice/engine.cpp` | yes |
 | Channels, DMs, friends, the UI | `src/dc/client.cpp`, `src/concepts/` | **no** — dies with the app |
@@ -47,30 +48,41 @@ pushed over the existing localhost socket.
 
 ## Milestone 3 — Go Live
 
-Two parts, very different in risk.
+The daemon publishes the running game to the call the player is in. The app
+arms it (L2 on the call screen); the daemon survives the game launch, so the
+stream belongs to the call and not to the app.
 
-1. **Discord side** (portable, MIT): `ps5-discord-ng/stream/` implements the
-   signalling — `OP 18 STREAM_CREATE` / `OP 19 STREAM_DELETE`, the stream's own
-   voice websocket and UDP, a separate DAVE group, H.264 RTP and Opus. It is
-   MIT-licensed, so it can be ported into this GPL-3.0-or-later project the
-   way `presence.c` was. `src/voice/engine.cpp` already speaks the voice
-   gateway, DAVE and Opus, which is most of the vocabulary.
-2. **Capture** (firmware-specific, console-only): `stream/stream_avcap.c` loads
-   the system video-encoder module, allocates encoder memory, opens video and
-   audio encoder handles and reads Annex-B access units, with the
-   `SCREEN_SHARE` resource-arbitrator feature. This is not Remote Play: it is
-   the same encoder the console's own recorder uses, and it needs the payload's
-   privileges. It cannot be validated without hardware, and the module name and
-   call signatures differ between firmware lines.
+Ported from `ps5-discord-ng/stream/` (MIT, Copyright (c) 2026 geodox):
+
+| Piece | Where |
+| --- | --- |
+| Stream signalling: `OP 18 STREAM_CREATE`, `OP 19 STREAM_DELETE`, `OP 21` ping, `OP 22` pause, and the `STREAM_CREATE` / `STREAM_SERVER_UPDATE` dispatches | `src/dc/presence_gateway.cpp` |
+| Second voice websocket, IP discovery, `OP 1` select protocol, `OP 4` session description, `OP 5`/`12`, DAVE ops, pause/resume | `src/stream/stream_session.cpp` |
+| DAVE for the stream (its own MLS group, H.264 + Opus SSRCs) | `src/stream/stream_dave.cpp` |
+| SRTP datagram framing (`aead_aes256_gcm_rtpsize`) | `src/stream/srtp_frame.cpp` |
+| H.264 FU-A / Opus RTP packetization | `src/stream/rtp_packetizer.cpp` |
+| Hardware capture (`libSceAvcap2`) | `src/stream/stream_avcap.c` |
+
+`src/stream/` and `src/dc/presence_gateway.cpp` are daemon-only: they call
+payload kernel APIs, so `tools/build.sh` leaves them out of the title and
+`tools/build-bg-voice.sh` links them.
+
+The stream identifies with the **call's** voice session id, which the daemon
+keeps from `JOIN`. The Home screen produces black frames, so the daemon feeds
+its game detection into the session; frames are dropped and the stream is
+paused (`OP 22`) whenever no game is running, and a keyframe is requested when
+video resumes or a viewer asks for one (`RTCP PLI`).
+
+Capture is firmware-specific and console-only: `stream_avcap.c` loads the
+system video-encoder module, allocates encoder memory, opens video and audio
+encoder handles and reads Annex-B access units, with the `SCREEN_SHARE`
+resource-arbitrator feature. It is the same encoder the console's recorder
+uses, and it needs the payload's privileges. The module name and call
+signatures differ between firmware lines.
 
 `abhi245y/dcord` reaches a similar result by looping a Remote Play session back
 into the console and taking over a USB DualSense. Its Go Live code is
-AGPL-3.0-or-later; it was consulted for behaviour, not copied. The Remote Play
-route also needs pairing and controller takeover, which is more moving parts
-than the encoder route for this project.
-
-Until capture is proven on a console, a Go Live button would be a lie. The
-button ships with the capability, not before it.
+AGPL-3.0-or-later; it was consulted for behaviour, not copied.
 
 ## Milestone 4 — Game Base
 
@@ -96,6 +108,26 @@ already useful, the core makes them durable, and Game Base is the last layer.
 | --- | --- |
 | Builds, links, packages | `make app` on the pinned toolchain |
 | No host regressions | `make test-unit`, `make test-integration` |
+| RTP packetization and SRTP framing | host unit tests (`rtp_packetizer_test`, `srtp_frame_test`) |
 | Daemon starts and answers `PING`/`AUTH` | console only |
 | Presence appears on Discord while a game runs | console only, with a signed-in account |
-| Encoder capture, Go Live, Game Base patch | console only, per firmware |
+| Encoder capture and Go Live reach viewers | console only, with a signed-in account and a voice channel |
+| Game Base patch | console only, per firmware |
+
+## Go Live controls
+
+On the call screen:
+
+- **R2** mutes the microphone.
+- **L2** arms Go Live ("Yayınla"), or disarms it ("Yayını Kapat"). The button
+  turns green when armed and red while publishing. The daemon starts
+  publishing once a game is running; leaving the call stops it and clears the
+  arm.
+- **Triangle** leaves the call, which also ends the stream.
+
+The app talks to the daemon over `STREAM START|STOP|AUTO` (`src/voice/bg_protocol.hpp`,
+`kVersion` 6). `STATUS` carries `stream=`, `stream_armed=`, `stream_viewers=`,
+`stream_fps=`, `stream_kbps=` and `stream_dave=` for the call screen.
+
+The daemon logs the stream to `/data/ps5discord/stream.log` (redacted like
+`bg-voice.log`).

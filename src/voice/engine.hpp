@@ -43,6 +43,9 @@ struct Status
     bool mic = false;               // the microphone is open
     std::string mic_error;          // why it is not
     bool muted = false;
+    // Go Live, when the background daemon owns the call.
+    bool stream = false;       // the game is being published now
+    bool stream_armed = false; // publishes by itself once a game runs
 };
 
 class Engine

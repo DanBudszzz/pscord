@@ -1,4 +1,4 @@
-// ps5-discord - Presence-only gateway session for the background daemon.
+// ps5-discord - Background gateway session for presence and Go Live.
 // Copyright (C) 2026 Desstann
 // SPDX-License-Identifier: MIT
 //
@@ -7,10 +7,17 @@
 // is what keeps Rich Presence (and the play timer) alive after that happens.
 // It reports only while the app is gone, so the two never fight over the
 // activity; the app keeps owning presence in the foreground.
+//
+// The same connection carries Go Live's signalling: STREAM_CREATE (op 18),
+// STREAM_DELETE (op 19), STREAM_PING (op 21) and STREAM_SET_PAUSED (op 22),
+// plus the STREAM_CREATE / STREAM_SERVER_UPDATE dispatches that name the RTC
+// server the media session connects to.
 #pragma once
 
 #include <functional>
 #include <string>
+
+#include "stream/stream_session.hpp"
 
 namespace dc::presence
 {
@@ -22,5 +29,36 @@ namespace dc::presence
 // quiet then, so the two connections never race for the same activity.
 void start_background_gateway(std::function<std::string()> token,
                               std::function<bool()> app_running);
+
+// The voice channel Go Live publishes to. The daemon sets this from the JOIN
+// command it received from the app: guild and channel select the stream, and
+// the voice session id lets the media websocket join the same call.
+void set_stream_target(const std::string &guild_id, const std::string &channel_id,
+                       const std::string &session_id, const std::string &user_id);
+
+// Streaming quality; defaults are 720p30 at 6 Mbps.
+void set_stream_options(const dc::stream::Options &options);
+
+// Asks for a stream to start (true) or stop (false). A start waits until the
+// gateway has both STREAM_CREATE and STREAM_SERVER_UPDATE.
+void request_stream(bool start);
+
+// Arms Go Live so it starts by itself as soon as the daemon reports a game.
+void set_stream_auto(bool on);
+bool stream_auto();
+
+struct StreamSummary
+{
+    bool armed = false; // auto-start armed
+    bool active = false;
+    dc::stream::Phase phase = dc::stream::Phase::idle;
+    bool dave = false;
+    unsigned fps = 0;
+    unsigned kbps = 0;
+    unsigned viewers = 0;
+    std::string error;
+};
+
+StreamSummary stream_summary();
 
 } // namespace dc::presence

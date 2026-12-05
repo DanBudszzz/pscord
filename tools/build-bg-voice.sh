@@ -45,6 +45,12 @@ sources=(
     "$root/src/dc/presence_gateway.cpp"
     "$root/src/dc/util/base64.cpp"
     "$root/src/i18n/i18n.cpp"
+    "$root/src/stream/stream_avcap.c"
+    "$root/src/stream/stream_log.c"
+    "$root/src/stream/rtp_packetizer.cpp"
+    "$root/src/stream/srtp_frame.cpp"
+    "$root/src/stream/stream_dave.cpp"
+    "$root/src/stream/stream_session.cpp"
     "$root/src/third_party/yyjson/yyjson.c"
 )
 
@@ -52,8 +58,9 @@ objects=()
 for source in "${sources[@]}"; do
     object="$build/$(basename "$source").o"
     if [[ $source == *.c ]]; then
-        # Vendored C (yyjson) is compiled as published.
-        "$cc" -std=c11 -O2 -w -I"$root/src" -c "$source" -o "$object"
+        # Vendored C (yyjson, the capture/log modules) is compiled as published.
+        "$cc" -std=c11 -O2 -w -I"$root/src" -I"$pacbrew/include" -I"$pacbrew/include/opus" \
+            -c "$source" -o "$object"
     else
         "$cxx" "${flags[@]}" -c "$source" -o "$object"
     fi

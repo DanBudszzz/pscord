@@ -82,6 +82,15 @@ Presence payload from
 2026 geodox, MIT licence. It was rewritten in C++ for this client and adds a
 self-process filter so PSCord never reports itself.
 
+## Go Live
+
+`src/stream/` and the stream signalling in `src/dc/presence_gateway.cpp` are
+ported from the `stream/` subsystem of ps5-discord-ng, Copyright (c) 2026
+geodox, MIT licence. `stream_avcap.c` and `stream_log.c` are adapted as
+published; the RTP packetizer, SRTP framing, DAVE wrapper and session driver
+were rewritten in C++ on this project's websocket, libdave and libsodium
+layers, and are covered by host unit tests.
+
 ## OpenGL runtime
 
 The PS5 build statically links the

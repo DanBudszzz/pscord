@@ -192,6 +192,9 @@ Status parse_status(const std::string &line)
                    : value == 3 ? Phase::failed
                                 : Phase::idle;
     status.mic = line.find("mic=1") != std::string::npos;
+    status.stream_armed = line.find("stream_armed=1") != std::string::npos;
+    status.stream =
+        line.find(" stream=2") != std::string::npos || line.find(" stream=3") != std::string::npos;
     const auto err = line.find("mic_error=");
     if (err != std::string::npos)
     {
@@ -479,6 +482,21 @@ bool set_muted(bool muted, std::string *error)
 {
     std::string reply;
     if (!exchange(std::string("MUTE ") + (muted ? "1" : "0"), &reply, 1000) ||
+        reply.rfind("OK", 0) != 0)
+    {
+        if (error)
+        {
+            *error = reply.empty() ? "no reply" : reply;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool set_stream_auto(bool on, std::string *error)
+{
+    std::string reply;
+    if (!exchange(std::string("STREAM AUTO ") + (on ? "1" : "0"), &reply, 1000) ||
         reply.rfind("OK", 0) != 0)
     {
         if (error)
