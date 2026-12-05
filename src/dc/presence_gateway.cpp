@@ -129,6 +129,8 @@ struct StreamState
 };
 
 StreamState g_stream;
+std::mutex g_rejoin_mu;
+std::function<void(const VoiceRejoin &)> g_rejoin;
 
 // The card's four choices. Index 0 is the default the daemon already used.
 const dc::stream::Options kPresets[] = {
@@ -141,6 +143,12 @@ constexpr int kPresetCount = int(sizeof(kPresets) / sizeof(kPresets[0]));
 
 constexpr int kStreamStartTimeoutS = 15;
 constexpr int kStreamPingS = 20;
+// A rejected or unanswered STREAM_CREATE is retried with backoff, and the arm
+// is dropped after a few refusals so a wrong channel cannot flood the gateway.
+constexpr int kStreamRetryMinS = 5;
+constexpr int kStreamRetryMaxS = 60;
+constexpr int kStreamRetryGiveUp = 3;
+constexpr int kVoiceClaimWaitS = 6;
 
 void send_stream_create(net::WebSocket &ws)
 {
@@ -173,6 +181,26 @@ void send_stream_stop(net::WebSocket &ws, const std::string &key)
     }
     ws.send_text(json{{"op", 19}, {"d", {{"stream_key", key}}}}.dump());
     std::printf("[presence] OP 19 STREAM_DELETE\n");
+}
+
+// Discord scopes a voice state to the gateway connection that sent OP 4.
+// After the app closes, its voice state goes with it, so the daemon claims the
+// channel on its own session before asking to stream.
+void send_voice_join(net::WebSocket &ws, const std::string &guild, const std::string &channel)
+{
+    if (channel.empty())
+    {
+        return;
+    }
+    const json frame = {{"op", 4},
+                        {"d",
+                         {{"guild_id", guild.empty() ? json(nullptr) : json(guild)},
+                          {"channel_id", channel},
+                          {"self_mute", false},
+                          {"self_deaf", false},
+                          {"self_video", false}}}};
+    ws.send_text(frame.dump());
+    std::printf("[presence] OP 4 claiming voice chan=%s\n", channel.c_str());
 }
 
 // One gateway session. Returns true when it stopped because the app came back
@@ -216,6 +244,14 @@ bool run_session(const std::function<std::string()> &token_fn,
     auto last_stream_ping = Clock::now();
     auto last_stream_start = Clock::now() - std::chrono::seconds(60);
     auto next_stream_check = Clock::now();
+    // The voice state Discord needs before STREAM_CREATE. READY names this
+    // connection; only a VOICE_STATE_UPDATE carrying it belongs to us.
+    std::string gateway_session;
+    bool voice_claimed = false;
+    bool voice_claim_sent = false;
+    auto voice_claim_at = Clock::now();
+    int stream_failures = 0;
+    auto next_stream_retry = Clock::now();
 
     // Leaving this connection ends the media session too: the stream key
     // belongs to it and a new session would need a fresh STREAM_CREATE.
@@ -228,6 +264,8 @@ bool run_session(const std::function<std::string()> &token_fn,
         }
         std::lock_guard<std::mutex> hold(g_stream.mu);
         g_stream.viewers = 0;
+        voice_claimed = false;
+        voice_claim_sent = false;
     };
 
     for (;;)
@@ -296,6 +334,7 @@ bool run_session(const std::function<std::string()> &token_fn,
                     {
                         ready = true;
                         next_poll = Clock::now();
+                        gateway_session = d.value("session_id", "");
                         self_id = d.contains("user") ? d["user"].value("id", "") : "";
                         std::printf("[presence] gateway ready\n");
                     }
@@ -305,6 +344,8 @@ bool run_session(const std::function<std::string()> &token_fn,
                         rtc_server = d.value("rtc_server_id", "");
                         rtc_channel = d.value("rtc_channel_id", "");
                         stream_created = !stream_key.empty();
+                        stream_failures = 0;
+                        next_stream_retry = Clock::now();
                         if (d.contains("viewer_ids") && d["viewer_ids"].is_array())
                         {
                             std::lock_guard<std::mutex> hold(g_stream.mu);
@@ -312,6 +353,47 @@ bool run_session(const std::function<std::string()> &token_fn,
                         }
                         std::printf("[presence] STREAM_CREATE rtc_channel=%s\n",
                                     rtc_channel.c_str());
+                    }
+                    else if (type == "VOICE_SERVER_UPDATE")
+                    {
+                        // Answer to our OP 4: a new voice session for this
+                        // gateway connection. Hand it to the voice engine, or
+                        // background audio stays on the app's dead token.
+                        const std::string endpoint = d.value("endpoint", "");
+                        const std::string token = d.value("token", "");
+                        const std::string guild =
+                            d.contains("guild_id") && d["guild_id"].is_string()
+                                ? d["guild_id"].get<std::string>()
+                                : "";
+                        std::string target_guild;
+                        std::string target_channel;
+                        {
+                            std::lock_guard<std::mutex> hold(g_stream.mu);
+                            target_guild = g_stream.guild_id;
+                            target_channel = g_stream.channel_id;
+                        }
+                        if ((voice_claimed || voice_claim_sent) && !endpoint.empty() &&
+                            !token.empty() &&
+                            (guild.empty() || target_guild.empty() || guild == target_guild))
+                        {
+                            VoiceRejoin info;
+                            info.endpoint = endpoint;
+                            info.token = token;
+                            info.session_id = gateway_session;
+                            info.server_id = target_guild;
+                            info.channel_id = target_channel;
+                            info.user_id = self_id;
+                            std::function<void(const VoiceRejoin &)> handler;
+                            {
+                                std::lock_guard<std::mutex> hold(g_rejoin_mu);
+                                handler = g_rejoin;
+                            }
+                            if (handler)
+                            {
+                                handler(info);
+                                std::printf("[presence] voice rejoined for background Go Live\n");
+                            }
+                        }
                     }
                     else if (type == "STREAM_SERVER_UPDATE")
                     {
@@ -331,12 +413,27 @@ bool run_session(const std::function<std::string()> &token_fn,
                     }
                     else if (type == "STREAM_DELETE")
                     {
-                        std::printf("[presence] STREAM_DELETE (%s)\n",
-                                    d.value("reason", std::string("?")).c_str());
+                        const std::string reason = d.value("reason", std::string("?"));
+                        std::printf("[presence] STREAM_DELETE (%s)\n", reason.c_str());
                         dc::stream::Session::instance().stop();
                         stream_created = false;
                         stream_asked = false;
                         stream_key.clear();
+                        ++stream_failures;
+                        const int shift = std::min(stream_failures - 1, 4);
+                        const int delay = std::min(kStreamRetryMinS << shift, kStreamRetryMaxS);
+                        next_stream_retry = Clock::now() + std::chrono::seconds(delay);
+                        if (stream_failures >= kStreamRetryGiveUp)
+                        {
+                            {
+                                std::lock_guard<std::mutex> hold(g_stream.mu);
+                                g_stream.auto_start = false;
+                                g_stream.want_start = false;
+                            }
+                            std::printf("[presence] Go Live gave up after %d rejections; "
+                                        "press L2 to try again\n",
+                                        stream_failures);
+                        }
                     }
                     else if (type == "VOICE_STATE_UPDATE" &&
                              d.value("user_id", std::string()) == self_id)
@@ -350,6 +447,8 @@ bool run_session(const std::function<std::string()> &token_fn,
                             dc::stream::Session::instance().stop();
                             stream_created = false;
                             stream_asked = false;
+                            voice_claimed = false;
+                            voice_claim_sent = false;
                             std::lock_guard<std::mutex> hold(g_stream.mu);
                             g_stream.voice_session.clear();
                         }
@@ -362,6 +461,15 @@ bool run_session(const std::function<std::string()> &token_fn,
                             {
                                 std::lock_guard<std::mutex> hold(g_stream.mu);
                                 g_stream.voice_session = session;
+                            }
+                            if (!voice_claimed &&
+                                (gateway_session.empty() || session == gateway_session))
+                            {
+                                // This state is ours (not the app's): Discord
+                                // will now accept STREAM_CREATE on this socket.
+                                voice_claimed = true;
+                                voice_claim_sent = false;
+                                std::printf("[presence] voice session claimed\n");
                             }
                         }
                     }
@@ -380,16 +488,44 @@ bool run_session(const std::function<std::string()> &token_fn,
         {
             next_stream_check = Clock::now() + std::chrono::milliseconds(500);
             bool want = false;
+            bool armed = false;
+            bool requested = false;
             dc::stream::Options options;
+            std::string guild;
             std::string channel;
             {
                 std::lock_guard<std::mutex> hold(g_stream.mu);
-                want = g_stream.want_start || (g_stream.auto_start && game_valid);
+                armed = g_stream.auto_start;
+                requested = g_stream.want_start;
+                want = requested || (armed && game_valid);
                 options = g_stream.options;
+                guild = g_stream.guild_id;
                 channel = g_stream.channel_id;
+            }
+            if (!armed && !requested)
+            {
+                // The user disarmed (or was disarmed after a rejection): the
+                // next arm starts with a clean retry budget.
+                stream_failures = 0;
+                next_stream_retry = Clock::now();
             }
             const bool running = dc::stream::Session::instance().running();
             const auto status = dc::stream::Session::instance().status();
+
+            // Discord needs a voice state owned by this gateway session before
+            // it accepts STREAM_CREATE. Claim it only when a stream is wanted.
+            if (want && !channel.empty() && !voice_claimed && !voice_claim_sent)
+            {
+                send_voice_join(ws, guild, channel);
+                voice_claim_sent = true;
+                voice_claim_at = Clock::now();
+            }
+            else if (want && !voice_claimed && voice_claim_sent &&
+                     Clock::now() - voice_claim_at > std::chrono::seconds(kVoiceClaimWaitS))
+            {
+                voice_claim_sent = false; // no VOICE_STATE_UPDATE yet; try again
+                std::printf("[presence] voice claim timed out, retrying\n");
+            }
 
             if (!want && (stream_created || running))
             {
@@ -400,9 +536,12 @@ bool run_session(const std::function<std::string()> &token_fn,
                 stream_asked = false;
                 stream_paused = false;
                 stream_key.clear();
+                stream_failures = 0;
+                next_stream_retry = Clock::now();
                 std::printf("[presence] Go Live stopped\n");
             }
-            else if (want && !stream_asked && !stream_created && !running && !channel.empty())
+            else if (want && voice_claimed && !stream_asked && !stream_created && !running &&
+                     !channel.empty() && Clock::now() >= next_stream_retry)
             {
                 send_stream_create(ws);
                 stream_asked = true;
@@ -413,6 +552,7 @@ bool run_session(const std::function<std::string()> &token_fn,
                      Clock::now() - stream_asked_at > std::chrono::seconds(kStreamStartTimeoutS))
             {
                 stream_asked = false; // Discord did not answer; try again later
+                next_stream_retry = Clock::now() + std::chrono::seconds(kStreamRetryMinS);
                 std::printf("[presence] Go Live start timed out, retrying\n");
             }
 
@@ -566,6 +706,12 @@ void set_stream_target(const std::string &guild_id, const std::string &channel_i
     g_stream.channel_id = channel_id;
     g_stream.voice_session = session_id;
     g_stream.user_id = user_id;
+}
+
+void set_voice_rejoin(std::function<void(const VoiceRejoin &)> handler)
+{
+    std::lock_guard<std::mutex> hold(g_rejoin_mu);
+    g_rejoin = std::move(handler);
 }
 
 void set_stream_options(const dc::stream::Options &options)

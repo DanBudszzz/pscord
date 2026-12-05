@@ -414,14 +414,14 @@ Message parse_message(yyjson_val *m)
         if (msg.reply_content.empty())
         {
             msg.reply_content = yyjson_arr_size(yyjson_obj_get(ref, "attachments")) > 0
-                                    ? i18n::T("Eki görüntülemek için tıkla")
-                                    : "Mesaj";
+                                    ? i18n::T("Click to see attachment")
+                                    : "Message";
         }
     }
     else if (yyjson_is_obj(yyjson_obj_get(m, "message_reference")) && msg.type == 19)
     {
         msg.reply = true;
-        msg.reply_content = "Orijinal mesaj silindi";
+        msg.reply_content = "The original message was deleted";
     }
     return msg;
 }
@@ -642,15 +642,6 @@ net::HttpReply Client::web_api(const std::string &method, const std::string &pat
     {
         reply.content_type = "text/html; charset=utf-8";
         reply.body = web::kSignInPage;
-        for (const char *text : web::kSignInTexts)
-        {
-            const std::string translated = i18n::T(text);
-            for (size_t at = reply.body.find(text); at != std::string::npos;
-                 at = reply.body.find(text, at + translated.size()))
-            {
-                reply.body.replace(at, std::strlen(text), translated);
-            }
-        }
         return reply;
     }
     if (method == "GET" && path == "/api/state")
@@ -680,7 +671,7 @@ net::HttpReply Client::web_api(const std::string &method, const std::string &pat
         if (token.empty())
         {
             reply.status = 400;
-            reply.body = "{\"message\":\"Token boş\"}";
+            reply.body = "{\"message\":\"Token is empty\"}";
             return reply;
         }
         {
@@ -742,7 +733,7 @@ std::string Client::web_login(const std::string &path, const std::string &body)
     std::printf("[dc] web %s -> HTTP %d\n", path.c_str(), r.status);
     if (r.status == 0)
     {
-        return "{\"message\":\"PS5 Discord'a bağlanamadı: " + json_escape(r.error) + "\"}";
+        return "{\"message\":\"Could not reach PSCord: " + json_escape(r.error) + "\"}";
     }
     yyjson_doc *out = yyjson_read(r.body.data(), r.body.size(), 0);
     std::string token = str(yyjson_doc_get_root(out), "token");
@@ -839,7 +830,7 @@ void Client::send_message(const std::string &text)
                 update(
                     [&](Snapshot &s) {
                         s.channel_error =
-                            i18n::T("Mesaj gönderilemedi (%s)", std::to_string(r.status));
+                            i18n::T("Could not send the message (%s)", std::to_string(r.status));
                     });
             }
         });
@@ -944,7 +935,7 @@ void Client::rejoin_voice()
             s.voice_channel_id = channel;
             s.voice_muted = voice_muted_;
         });
-    notify(i18n::T("Sesli kanala yeniden bağlanılıyor"));
+    notify(i18n::T("Rejoining the voice channel"));
 }
 
 void Client::check_invite()
@@ -1382,7 +1373,7 @@ void Client::voice_watchdog()
                 s.voice_guild_id.clear();
                 s.voice_channel_id.clear();
             });
-        notify(i18n::T("Discord ses sunucusu yanıt vermedi, kanala tekrar gir"));
+        notify(i18n::T("Discord's voice server did not answer; rejoin the channel"));
     }
 }
 
@@ -1418,7 +1409,7 @@ void Client::retry_connect()
                 [](Snapshot &s)
                 {
                     s.state = State::connecting;
-                    s.status = i18n::T("Discord'a bağlanılıyor...");
+                    s.status = i18n::T("Connecting to Discord...");
                 });
         });
 }
@@ -1471,7 +1462,7 @@ void Client::run()
                     fresh.web_error = s.web_error;
                     s = fresh;
                     s.state = State::login;
-                    s.status = i18n::T("QR kodu hazırlanıyor...");
+                    s.status = i18n::T("Preparing the QR code...");
                 });
             if (!login_with_qr())
             {
@@ -1498,7 +1489,7 @@ bool Client::login_with_qr()
     RemoteAuthKey key;
     if (!key.ok())
     {
-        update([](Snapshot &s) { s.status = i18n::T("Anahtar üretilemedi"); });
+        update([](Snapshot &s) { s.status = i18n::T("Could not create a key"); });
         return false;
     }
     net::WebSocket ws;
@@ -1506,7 +1497,7 @@ bool Client::login_with_qr()
                     {{"Origin", "https://discord.com"}, {"User-Agent", kUserAgent}}))
     {
         std::string error = ws.error();
-        update([&](Snapshot &s) { s.status = i18n::T("Bağlanılamadı: ") + error; });
+        update([&](Snapshot &s) { s.status = i18n::T("Could not connect: ") + error; });
         return false;
     }
     int heartbeat_ms = 41250;
@@ -1547,7 +1538,7 @@ bool Client::login_with_qr()
                 {
                     s.qr_url.clear();
                     s.pending_user.clear();
-                    s.status = i18n::T("QR kodunun süresi doldu, yenileniyor...");
+                    s.status = i18n::T("The QR code expired, renewing...");
                 });
             return false;
         }
@@ -1606,14 +1597,14 @@ bool Client::login_with_qr()
                 [&](Snapshot &s)
                 {
                     s.pending_user = who;
-                    s.status = i18n::T("Telefonda girişi onayla");
+                    s.status = i18n::T("Confirm the sign-in on your phone");
                 });
         }
         else if (op == "pending_login")
         {
             std::string ticket = str(root, "ticket");
             yyjson_doc_free(doc);
-            update([](Snapshot &s) { s.status = i18n::T("Giriş yapılıyor..."); });
+            update([](Snapshot &s) { s.status = i18n::T("Signing in..."); });
             net::Response r =
                 net::request("POST", std::string(kApi) + "/users/@me/remote-auth/login",
                              api_headers({}), "{\"ticket\":\"" + json_escape(ticket) + "\"}");
@@ -1628,7 +1619,7 @@ bool Client::login_with_qr()
                     [&](Snapshot &s)
                     {
                         s.qr_url.clear();
-                        s.status = i18n::T("Giriş başarısız: ") + why;
+                        s.status = i18n::T("Sign-in failed: ") + why;
                     });
                 ws.close();
                 return false;
@@ -1643,7 +1634,7 @@ bool Client::login_with_qr()
                 [](Snapshot &s)
                 {
                     s.pending_user.clear();
-                    s.status = i18n::T("Giriş telefonda iptal edildi");
+                    s.status = i18n::T("Sign-in was cancelled on the phone");
                 });
         }
         yyjson_doc_free(doc);
@@ -1660,7 +1651,7 @@ void Client::run_gateway()
         [](Snapshot &s)
         {
             s.state = State::connecting;
-            s.status = i18n::T("Discord'a bağlanılıyor...");
+            s.status = i18n::T("Connecting to Discord...");
             s.qr_url.clear();
         });
     net::WebSocket ws;
@@ -1681,7 +1672,7 @@ void Client::run_gateway()
             [&](Snapshot &s)
             {
                 s.state = State::failed;
-                s.status = i18n::T("Bağlanılamadı: ") + error;
+                s.status = i18n::T("Could not connect: ") + error;
             });
         return;
     }
@@ -1689,7 +1680,7 @@ void Client::run_gateway()
         [](Snapshot &s)
         {
             s.state = State::connecting;
-            s.status = i18n::T("Discord yanıtı bekleniyor...");
+            s.status = i18n::T("Waiting for Discord...");
         });
     constexpr auto kHelloWait = std::chrono::seconds(20);
     constexpr auto kReadyWait = std::chrono::seconds(90);
@@ -1721,7 +1712,7 @@ void Client::run_gateway()
                 [](Snapshot &s)
                 {
                     s.state = State::failed;
-                    s.status = i18n::T("Discord yanıt vermedi");
+                    s.status = i18n::T("Discord did not respond");
                 });
             ws.close();
             return;
@@ -1732,7 +1723,7 @@ void Client::run_gateway()
                 [](Snapshot &s)
                 {
                     s.state = State::failed;
-                    s.status = i18n::T("Hesap yüklenemedi");
+                    s.status = i18n::T("Could not load your account");
                 });
             ws.close();
             return;
@@ -1791,7 +1782,7 @@ void Client::run_gateway()
                     [](Snapshot &s)
                     {
                         s.state = State::connecting;
-                        s.status = i18n::T("Discord'a bağlanılıyor...");
+                        s.status = i18n::T("Connecting to Discord...");
                     });
                 return;
             }
@@ -1808,8 +1799,8 @@ void Client::run_gateway()
                 {
                     s.state = State::failed;
                     s.status = code == 4004
-                                   ? std::string(i18n::T("Oturum geçersiz, tekrar giriş gerekiyor"))
-                                   : i18n::T("Bağlantı koptu: ") + error;
+                                   ? std::string(i18n::T("Session expired, please sign in again"))
+                                   : i18n::T("Connection lost: ") + error;
                 });
             return;
         }
@@ -1836,7 +1827,7 @@ void Client::run_gateway()
                 [](Snapshot &s)
                 {
                     s.state = State::connecting;
-                    s.status = i18n::T("Hesap yükleniyor...");
+                    s.status = i18n::T("Loading your account...");
                 });
             ws.send_text(
                 "{\"op\":2,\"d\":{\"token\":\"" + json_escape(token_) +
@@ -1857,7 +1848,7 @@ void Client::run_gateway()
                 [](Snapshot &s)
                 {
                     s.state = State::failed;
-                    s.status = i18n::T("Oturum geçersiz, tekrar giriş gerekiyor");
+                    s.status = i18n::T("Session expired, please sign in again");
                 });
             yyjson_doc_free(doc);
             ws.close();
@@ -2034,11 +2025,11 @@ void Client::apply_member_list(const void *data)
                 {
                     if (m.id == "online")
                     {
-                        m.label = i18n::T("Çevrim içi");
+                        m.label = i18n::T("Online");
                     }
                     else if (m.id == "offline")
                     {
-                        m.label = i18n::T("Çevrim dışı");
+                        m.label = i18n::T("Offline");
                     }
                     else if (g)
                     {
@@ -2144,7 +2135,7 @@ void Client::handle_dispatch(const std::string &type, const void *data)
         };
 
         Guild dms;
-        dms.name = i18n::T("Özel Mesajlar");
+        dms.name = i18n::T("Direct Messages");
         yyjson_arr_foreach(yyjson_obj_get(d, "private_channels"), idx, max, v)
         {
             Channel c;
@@ -2426,8 +2417,8 @@ void Client::handle_dispatch(const std::string &type, const void *data)
                         c->mentions++;
                         const std::string who =
                             msg.author.empty() ? std::string("Discord") : msg.author;
-                        note = guild_id.empty() ? i18n::T("%s mesaj gönderdi", who)
-                                                : i18n::T("%s seni etiketledi", who);
+                        note = guild_id.empty() ? i18n::T("%s sent a message", who)
+                                                : i18n::T("%s mentioned you", who);
                     }
                     refresh_guild(*g);
                 }
@@ -2691,11 +2682,12 @@ void Client::load_posts(const std::string &forum_id)
     }
     else if (r.status == 403)
     {
-        error = i18n::T("Bu kanalı görme iznin yok");
+        error = i18n::T("You don't have permission to see this channel");
     }
     else
     {
-        error = i18n::T("Mesajlar yüklenemedi (%s)", r.status ? std::to_string(r.status) : r.error);
+        error =
+            i18n::T("Could not load messages (%s)", r.status ? std::to_string(r.status) : r.error);
     }
     update(
         [&](Snapshot &s)
@@ -2764,11 +2756,12 @@ void Client::load_messages(const std::string &channel_id, const std::string &for
     }
     else if (r.status == 403)
     {
-        error = i18n::T("Bu kanalı görme iznin yok");
+        error = i18n::T("You don't have permission to see this channel");
     }
     else
     {
-        error = i18n::T("Mesajlar yüklenemedi (%s)", r.status ? std::to_string(r.status) : r.error);
+        error =
+            i18n::T("Could not load messages (%s)", r.status ? std::to_string(r.status) : r.error);
     }
     std::vector<std::string> authors;
     for (const Message &m : messages)

@@ -13,7 +13,7 @@ namespace hui
 
 namespace
 {
-constexpr std::uint8_t kVersion = 3; // 1 had no language; 2 saved the old Turkish default
+constexpr std::uint8_t kVersion = 4; // 2 and 3 saved a language; 4 is English only
 } // namespace
 
 std::string encode_settings(const Settings &settings)
@@ -31,7 +31,6 @@ std::string encode_settings(const Settings &settings)
     w.put(static_cast<std::uint8_t>(settings.resolution));
     w.put(static_cast<std::uint8_t>(settings.hint_size));
     w.put(static_cast<std::uint8_t>(settings.concept_index));
-    w.put(static_cast<std::uint8_t>(settings.language));
     return w.data();
 }
 
@@ -53,12 +52,8 @@ bool decode_settings(std::string_view data, Settings *settings)
     s.resolution = std::clamp<int>(r.get<std::uint8_t>(), 0, Settings::kResolutionCount - 1);
     s.hint_size = std::clamp<int>(r.get<std::uint8_t>(), 0, 2);
     s.concept_index = r.get<std::uint8_t>();
-    if (version >= 2)
-    {
-        const int language = std::clamp<int>(r.get<std::uint8_t>(), 0, 1);
-        if (version >= 3)
-            s.language = language;
-    }
+    if (version >= 2 && version < 4)
+        r.get<std::uint8_t>(); // the language byte older versions saved
     if (!r.finished())
         return false;
     *settings = s;

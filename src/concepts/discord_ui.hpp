@@ -87,7 +87,7 @@ class Images
     std::size_t bytes_ = 0;
 };
 
-// Extra style bit for "(düzenlendi)" after an edited message.
+// Extra style bit for "(edited)" after an edited message.
 constexpr std::uint16_t kEdited = 0x200;
 
 struct RichRun

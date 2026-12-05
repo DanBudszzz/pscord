@@ -94,13 +94,13 @@ std::string close_reason(int code, const std::string &error)
     switch (code)
     {
     case 4006:
-        return i18n::T("Ses oturumu geçersiz oldu");
+        return i18n::T("The voice session expired");
     case 4014:
-        return i18n::T("Ses kanalından çıkarıldın");
+        return i18n::T("You were removed from the voice channel");
     case 4017:
-        return i18n::T("Ses sunucusu uçtan uca şifreleme istedi");
+        return i18n::T("The voice server asked for end-to-end encryption");
     default:
-        return i18n::T("Ses bağlantısı koptu (%s)", error);
+        return i18n::T("Voice connection lost (%s)", error);
     }
 }
 
@@ -172,10 +172,10 @@ class Connection
 
     void run()
     {
-        owner_.set(Phase::connecting, i18n::T("Ses sunucusuna bağlanılıyor..."));
+        owner_.set(Phase::connecting, i18n::T("Connecting to the voice server..."));
         if (!ws_.connect("wss://" + info_.endpoint + "/?v=8"))
         {
-            owner_.set(Phase::failed, i18n::T("Ses sunucusuna bağlanılamadı: ") + ws_.error());
+            owner_.set(Phase::failed, i18n::T("Could not reach the voice server: ") + ws_.error());
             return;
         }
         send_json({{"op", 0},
@@ -473,8 +473,8 @@ class Connection
         }
         latest_version_ = version;
         owner_.set(Phase::connected,
-                   version > 0 ? i18n::T("Ses bağlantısı kuruldu, uçtan uca şifreli")
-                               : i18n::T("Ses bağlantısı kuruldu"),
+                   version > 0 ? i18n::T("Voice connected, end-to-end encrypted")
+                               : i18n::T("Voice connected"),
                    version > 0);
     }
 
@@ -528,7 +528,7 @@ class Connection
         udp_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (udp_ < 0)
         {
-            owner_.set(Phase::failed, i18n::T("Ses için UDP soketi açılamadı"));
+            owner_.set(Phase::failed, i18n::T("Could not open a UDP socket for voice"));
             return;
         }
         server_.sin_family = AF_INET;
@@ -536,7 +536,7 @@ class Connection
         if (inet_pton(AF_INET, ip.c_str(), &server_.sin_addr) != 1 &&
             !dc::net::resolve(ip, server_.sin_addr))
         {
-            owner_.set(Phase::failed, i18n::T("Ses sunucusunun adresi çözülemedi"));
+            owner_.set(Phase::failed, i18n::T("Could not resolve the voice server"));
             return;
         }
         timeval tv{1, 0};
@@ -563,7 +563,7 @@ class Connection
         }
         if (address.empty())
         {
-            owner_.set(Phase::failed, i18n::T("Ses sunucusuna UDP ile ulaşılamadı"));
+            owner_.set(Phase::failed, i18n::T("Could not reach the voice server over UDP"));
             return;
         }
         aes_ = std::find(modes.begin(), modes.end(), "aead_aes256_gcm_rtpsize") != modes.end() &&
@@ -584,7 +584,7 @@ class Connection
         const std::vector<uint8_t> key = d.value("secret_key", std::vector<uint8_t>());
         if (key.size() != key_.size())
         {
-            owner_.set(Phase::failed, i18n::T("Ses şifreleme anahtarı alınamadı"));
+            owner_.set(Phase::failed, i18n::T("Did not receive the voice encryption key"));
             return;
         }
         std::copy(key.begin(), key.end(), key_.begin());
@@ -592,8 +592,8 @@ class Connection
         have_key_ = true;
         const int version = d.value("dave_protocol_version", 0);
         owner_.set(Phase::connected, version > 0
-                                         ? i18n::T("Ses bağlandı, şifreleme anahtarları bekleniyor")
-                                         : i18n::T("Ses bağlantısı kuruldu"));
+                                         ? i18n::T("Voice connected, waiting for encryption keys")
+                                         : i18n::T("Voice connected"));
         dave_init(version);
         // Sending once opens the media path through NAT and the SFU.
         send_json({{"op", 5}, {"d", {{"speaking", 1}, {"delay", 0}, {"ssrc", ssrc_}}}});
@@ -615,7 +615,7 @@ class Connection
             else
             {
                 mic_.close();
-                error = i18n::T("Ses kodlayıcı açılamadı");
+                error = i18n::T("Could not start the voice encoder");
             }
         }
         owner_.set_mic(encoder_ != nullptr, error);
@@ -1015,7 +1015,7 @@ void *run_connection(void *arg)
     }
     catch (const std::exception &error)
     {
-        impl->set(Phase::failed, i18n::T("Ses hatası: ") + std::string(error.what()));
+        impl->set(Phase::failed, i18n::T("Voice error: ") + std::string(error.what()));
     }
     return nullptr;
 }
@@ -1048,7 +1048,7 @@ void Engine::start(const JoinInfo &info)
     stop();
     impl_->stop = false;
     impl_->info = info;
-    impl_->set(Phase::connecting, i18n::T("Ses kanalına bağlanılıyor..."));
+    impl_->set(Phase::connecting, i18n::T("Joining the voice channel..."));
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 1 << 20); // MLS and TLS work runs deep
@@ -1056,7 +1056,7 @@ void Engine::start(const JoinInfo &info)
     pthread_attr_destroy(&attr);
     if (!impl_->running)
     {
-        impl_->set(Phase::failed, i18n::T("Ses iş parçacığı başlatılamadı"));
+        impl_->set(Phase::failed, i18n::T("Could not start voice"));
     }
 }
 

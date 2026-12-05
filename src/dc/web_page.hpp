@@ -7,11 +7,11 @@ namespace dc::web
 {
 
 inline constexpr const char *kSignInPage = R"HTML(<!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PSCord - Giriş</title>
+<title>PSCord - Sign In</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #5865f2;
@@ -42,35 +42,35 @@ inline constexpr const char *kSignInPage = R"HTML(<!doctype html>
 <body>
 <div class="card">
   <h1>PSCord</h1>
-  <p class="sub">Hesabına giriş yap. Bilgiler doğrudan PS5'e gider, PSCord Discord'a kendisi bağlanır.</p>
+  <p class="sub">Sign in to your account. The details go straight to the PS5, and PSCord connects to Discord itself.</p>
 
   <form id="login">
-    <label for="email">E-posta veya telefon numarası</label>
+    <label for="email">Email or phone number</label>
     <input id="email" autocomplete="username" required>
-    <label for="password">Şifre</label>
+    <label for="password">Password</label>
     <input id="password" type="password" autocomplete="current-password" required>
     <div id="captcha" class="captcha hidden"></div>
-    <button id="send" type="submit">Giriş yap</button>
+    <button id="send" type="submit">Sign In</button>
   </form>
 
   <form id="mfa" class="hidden">
-    <label for="code">İki adımlı doğrulama kodu</label>
-    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 haneli kod veya yedek kod" required>
-    <button type="submit">Onayla</button>
+    <label for="code">Two-factor authentication code</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code or backup code" required>
+    <button type="submit">Confirm</button>
   </form>
 
   <div id="done" class="done hidden"></div>
   <div id="msg" class="msg"></div>
 
   <details id="tokenbox">
-    <summary>Token ile giriş</summary>
+    <summary>Sign in with a token</summary>
     <form id="token">
       <label for="tokenvalue">Discord token</label>
       <input id="tokenvalue" type="password">
-      <button type="submit">Token ile giriş yap</button>
+      <button type="submit">Sign in with a token</button>
     </form>
   </details>
-  <p class="note">Şifren bu bilgisayarda saklanmaz. PS5 yalnızca Discord'un verdiği oturumu tutar.</p>
+  <p class="note">Your password is not stored on this computer. The PS5 keeps only the session Discord gives it.</p>
 </div>
 
 <script src="https://js.hcaptcha.com/1/api.js?render=explicit" async defer></script>
@@ -89,7 +89,7 @@ function discordError(r) {
     const list = e[field] && e[field]._errors;
     if (list && list.length) return list[0].message;
   }
-  return r.message || "Giriş başarısız";
+  return r.message || "Sign-in failed";
 }
 
 async function post(path, body) {
@@ -101,7 +101,7 @@ async function post(path, body) {
 function finished() {
   ["login", "mfa", "tokenbox"].forEach((id) => $(id).classList.add("hidden"));
   $("done").classList.remove("hidden");
-  $("done").textContent = "Giriş yapıldı. PS5 ekranına bakabilirsin.";
+  $("done").textContent = "Signed in. You can look at the PS5 screen.";
   show("");
 }
 
@@ -115,7 +115,7 @@ async function handle(r) {
     return show("");
   }
   if (r.captcha_sitekey) {
-    if (typeof hcaptcha === "undefined") return show("Doğrulama yüklenemedi, sayfayı yenile.");
+    if (typeof hcaptcha === "undefined") return show("Could not load the verification, reload the page.");
     const box = $("captcha");
     box.innerHTML = "";
     box.classList.remove("hidden");
@@ -123,14 +123,14 @@ async function handle(r) {
       sitekey: r.captcha_sitekey,
       theme: "dark",
       callback: async (key) => {
-        show("Giriş yapılıyor...", true);
+        show("Signing in...", true);
         box.classList.add("hidden");
         await handle(await post("/api/login", { login: $("email").value, password: $("password").value,
           captcha_key: key, captcha_rqtoken: r.captcha_rqtoken || "", captcha_session_id: r.captcha_session_id || "" }));
       },
     });
     if (r.captcha_rqdata) hcaptcha.setData(id, { rqdata: r.captcha_rqdata });
-    return show("Discord bir doğrulama istiyor: kutuyu işaretle.", true);
+    return show("Discord is asking for verification: tick the box.", true);
   }
   show(discordError(r));
 }
@@ -138,22 +138,22 @@ async function handle(r) {
 $("login").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("send").disabled = true;
-  show("Giriş yapılıyor...", true);
+  show("Signing in...", true);
   try {
     await handle(await post("/api/login", { login: $("email").value, password: $("password").value }));
   } catch (e) {
-    show("PS5'e ulaşılamadı. Uygulama açık mı?");
+    show("Could not reach the PS5. Is the app open?");
   }
   $("send").disabled = false;
 });
 
 $("mfa").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  show("Kontrol ediliyor...", true);
+  show("Checking...", true);
   try {
     await handle(await post("/api/mfa", { code: $("code").value.replace(/\s/g, ""), ticket }));
   } catch (e) {
-    show("PS5'e ulaşılamadı. Uygulama açık mı?");
+    show("Could not reach the PS5. Is the app open?");
   }
 });
 
@@ -162,7 +162,7 @@ $("token").addEventListener("submit", async (ev) => {
   const r = await post("/api/token", { token: $("tokenvalue").value.trim() });
   if (r.ok) {
     $("done").classList.remove("hidden");
-    $("done").textContent = "Token PS5'e gönderildi. PS5 ekranına bakabilirsin.";
+    $("done").textContent = "Token sent to the PS5. You can look at the PS5 screen.";
     ["login", "mfa", "tokenbox"].forEach((id) => $(id).classList.add("hidden"));
     show("");
   } else {
@@ -176,7 +176,7 @@ setInterval(async () => {
     if (s.state === "ready") {
       ["login", "mfa", "tokenbox"].forEach((id) => $(id).classList.add("hidden"));
       $("done").classList.remove("hidden");
-      $("done").textContent = (s.me ? s.me + " olarak" : "") + " PS5'te giriş yapıldı.";
+      $("done").textContent = (s.me ? s.me + " as" : "") + " signed in on the PS5.";
       show("");
     }
   } catch (e) {}
@@ -185,27 +185,5 @@ setInterval(async () => {
 </body>
 </html>
 )HTML";
-
-// The page's text as written above, served through i18n::T() in the app's language.
-inline constexpr const char *kSignInTexts[] = {
-    R"T(<html lang="tr">)T",
-    R"T(<title>PSCord - Giriş</title>)T",
-    R"T(Hesabına giriş yap. Bilgiler doğrudan PS5'e gider, PSCord Discord'a kendisi bağlanır.)T",
-    R"T(E-posta veya telefon numarası)T",
-    R"T(>Şifre<)T",
-    R"T(İki adımlı doğrulama kodu)T",
-    R"T(Token ile giriş yap)T",
-    R"T(Token ile giriş)T",
-    R"T(>Giriş yap<)T",
-    R"T(Şifren bu bilgisayarda saklanmaz. PS5 yalnızca Discord'un verdiği oturumu tutar.)T",
-    R"T("Giriş başarısız")T",
-    R"T(Giriş yapıldı. PS5 ekranına bakabilirsin.)T",
-    R"T(Doğrulama yüklenemedi, sayfayı yenile.)T",
-    R"T(Giriş yapılıyor...)T",
-    R"T(Discord bir doğrulama istiyor: kutuyu işaretle.)T",
-    R"T(PS5'e ulaşılamadı. Uygulama açık mı?)T",
-    R"T(Token PS5'e gönderildi. PS5 ekranına bakabilirsin.)T",
-    R"T((s.me ? s.me + " olarak" : "") + " PS5'te giriş yapıldı.")T",
-};
 
 } // namespace dc::web

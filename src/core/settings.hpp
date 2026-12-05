@@ -30,7 +30,6 @@ struct Settings
     int hint_size = 1;
     // The design shown when the app opens (index into the concept list).
     int concept_index = 0;
-    int language = 1; // i18n::Lang: 0 Türkçe, 1 English
 
     struct Resolution
     {

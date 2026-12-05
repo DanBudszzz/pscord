@@ -202,11 +202,11 @@ Status parse_status(const std::string &line)
     }
     if (status.phase == Phase::connecting)
     {
-        status.text = "Ses kanalına bağlanılıyor...";
+        status.text = "Connecting to the voice channel...";
     }
     else if (status.phase == Phase::failed)
     {
-        status.text = status.mic_error.empty() ? "Ses hatası" : status.mic_error;
+        status.text = status.mic_error.empty() ? "Voice error" : status.mic_error;
     }
     return status;
 }
@@ -456,7 +456,7 @@ bool join(const JoinInfo &info, bool muted, std::string *error)
     }
     Status pending;
     pending.phase = Phase::connecting;
-    pending.text = "Ses kanalına bağlanılıyor...";
+    pending.text = "Connecting to the voice channel...";
     pending.muted = muted;
     remember(pending);
     watch();

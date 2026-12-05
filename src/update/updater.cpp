@@ -243,14 +243,14 @@ void Updater::run()
     if (!res.error.empty() || res.status != 200)
     {
         std::printf("[update] download failed status=%d %s\n", res.status, res.error.c_str());
-        set_phase(Phase::failed, "İndirme başarısız oldu. İnternet bağlantını kontrol et.");
+        set_phase(Phase::failed, "The download failed. Check your internet connection.");
         return;
     }
     if (file_sha256(bundle) != sha256)
     {
         std::remove(bundle.c_str());
         std::printf("[update] checksum mismatch\n");
-        set_phase(Phase::failed, "İndirilen güncelleme bozuk çıktı.");
+        set_phase(Phase::failed, "The downloaded update is corrupt.");
         return;
     }
 
@@ -319,13 +319,13 @@ bool Updater::install(const std::string &bundle)
     if (root.empty())
     {
         std::printf("[update] no writable install folder\n");
-        set_phase(Phase::failed, "Uygulama klasörüne yazılamadı.");
+        set_phase(Phase::failed, "Could not write to the app folder.");
         return false;
     }
     std::FILE *in = std::fopen(bundle.c_str(), "rb");
     if (!in)
     {
-        set_phase(Phase::failed, "Güncelleme dosyası açılamadı.");
+        set_phase(Phase::failed, "Could not open the update file.");
         return false;
     }
     char magic[sizeof(kBundleMagic)];
@@ -373,7 +373,7 @@ bool Updater::install(const std::string &bundle)
     {
         for (const std::string &path : written)
             std::remove((path + kNewSuffix).c_str());
-        set_phase(Phase::failed, "Güncelleme kurulamadı.");
+        set_phase(Phase::failed, "The update could not be installed.");
         return false;
     }
     for (const std::string &path : written)
@@ -383,7 +383,7 @@ bool Updater::install(const std::string &bundle)
         if (std::rename((path + kNewSuffix).c_str(), path.c_str()) != 0)
         {
             std::printf("[update] cannot replace %s\n", path.c_str());
-            set_phase(Phase::failed, "Güncelleme kurulamadı.");
+            set_phase(Phase::failed, "The update could not be installed.");
             return false;
         }
         // The console only starts an app whose files are open to all; fopen

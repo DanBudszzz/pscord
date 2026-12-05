@@ -241,7 +241,6 @@ int main()
     app::Shell shell(fonts, catalog, kDataRoot, renderer.glass_texture());
     const std::string version = read_content_version("/app0/sce_sys/param.json");
     shell.set_version(version);
-    i18n::set_language(static_cast<i18n::Lang>(shell.settings().language));
     dc_report_missing_imports();
     dc::Client::instance().set_invite_source(kInviteConfig, "/data/ps5discord/invite-launches.txt");
     dc::Client::instance().start(std::string(kAssets) + "/cacert.pem",
@@ -319,7 +318,6 @@ int main()
         if (shell.take_settings_changed())
         {
             const Settings &settings = shell.settings();
-            i18n::set_language(static_cast<i18n::Lang>(settings.language));
             mixer.set_bus_gain(audio::Bus::music, Settings::gain(settings.music_volume));
             mixer.set_bus_gain(audio::Bus::sfx, Settings::gain(settings.sfx_volume));
             mixer.set_bus_gain(audio::Bus::ui, Settings::gain(settings.ui_volume));

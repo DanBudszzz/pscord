@@ -251,8 +251,7 @@ class Inline
             {
                 flush();
                 const std::string name = names_.user ? names_.user(std::string(id)) : std::string();
-                mention("@" + (name.empty() ? std::string(i18n::T("bilinmeyen-kullanıcı")) : name),
-                        style);
+                mention("@" + (name.empty() ? std::string(i18n::T("unknown-user")) : name), style);
                 return true;
             }
         }
@@ -623,42 +622,36 @@ std::string format_timestamp(std::time_t when, char style, std::time_t now)
     {
         const long long diff = (long long)(now - when);
         const long long a = diff < 0 ? -diff : diff;
-        const bool english = i18n::language() == i18n::Lang::en;
         const char *unit;
         long long n;
         if (a < 60)
         {
-            n = a, unit = english ? "second" : "saniye";
+            n = a, unit = "second";
         }
         else if (a < 3600)
         {
-            n = a / 60, unit = english ? "minute" : "dakika";
+            n = a / 60, unit = "minute";
         }
         else if (a < 86400)
         {
-            n = a / 3600, unit = english ? "hour" : "saat";
+            n = a / 3600, unit = "hour";
         }
         else if (a < 86400 * 30)
         {
-            n = a / 86400, unit = english ? "day" : "gün";
+            n = a / 86400, unit = "day";
         }
         else if (a < 86400 * 365)
         {
-            n = a / (86400 * 30), unit = english ? "month" : "ay";
+            n = a / (86400 * 30), unit = "month";
         }
         else
         {
-            n = a / (86400 * 365), unit = english ? "year" : "yıl";
+            n = a / (86400 * 365), unit = "year";
         }
-        if (english)
         {
             const char *plural = n == 1 ? "" : "s";
             std::snprintf(buf, sizeof(buf), diff >= 0 ? "%lld %s%s ago" : "in %lld %s%s", n, unit,
                           plural);
-        }
-        else
-        {
-            std::snprintf(buf, sizeof(buf), diff >= 0 ? "%lld %s önce" : "%lld %s içinde", n, unit);
         }
         break;
     }

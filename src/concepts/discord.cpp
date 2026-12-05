@@ -97,10 +97,10 @@ void pop_utf8(std::string &text)
     }
 }
 
-// ui::upper only knows ASCII; channel categories are often Turkish.
+// ui::upper only knows ASCII; keep the letters other languages use.
 std::string upper_tr(const std::string &name)
 {
-    static const char *const kPairs[][2] = {{"ç", "Ç"}, {"ğ", "Ğ"}, {"ı", "I"}, {"i", "İ"},
+    static const char *const kPairs[][2] = {{"ç", "Ç"}, {"ğ", "Ğ"}, {"ı", "I"},
                                             {"ö", "Ö"}, {"ş", "Ş"}, {"ü", "Ü"}};
     std::string out;
     for (std::size_t i = 0; i < name.size();)
@@ -189,7 +189,7 @@ std::string time_label(std::int64_t ts)
     if (day == day_key(now))
         std::snprintf(buf, sizeof(buf), "%02d:%02d", local.tm_hour, local.tm_min);
     else if (day == day_key(now - 86400))
-        std::snprintf(buf, sizeof(buf), T("Dün saat %02d:%02d"), local.tm_hour, local.tm_min);
+        std::snprintf(buf, sizeof(buf), T("Yesterday at %02d:%02d"), local.tm_hour, local.tm_min);
     else
         std::snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d", local.tm_mday, local.tm_mon + 1,
                       local.tm_year + 1900, local.tm_hour, local.tm_min);
@@ -248,23 +248,6 @@ ui::Theme keyboard_theme()
     theme.radius = 8.0f;
     theme.radius_card = 12.0f;
     return theme;
-}
-
-ui::KeyboardLayout turkish_letters()
-{
-    ui::KeyboardLayout layout = ui::KeyboardLayout::letters();
-    std::vector<ui::KeyboardKey> row;
-    const char *pairs[][2] = {{"ç", "Ç"}, {"ğ", "Ğ"}, {"ı", "I"}, {"i", "İ"},
-                              {"ö", "Ö"}, {"ş", "Ş"}, {"ü", "Ü"}};
-    for (const auto &pair : pairs)
-    {
-        ui::KeyboardKey key;
-        key.text = pair[0];
-        key.shifted = pair[1];
-        row.push_back(key);
-    }
-    layout.rows.insert(layout.rows.end() - 1, row);
-    return layout;
 }
 
 // The modules of text as a QR code, row by row; size is 0 when it does not fit.
@@ -385,9 +368,9 @@ class Discord final : public app::Concept
         // R1 sends: Square already deletes, and navigating to Done on a stick
         // is slow for chat. The Done key shows the R1 glyph next to "Send".
         keys_.style.bindings.done = Action::page_next;
-        keys_.style.done_label = T("Gönder");
-        keys_.style.space_label = T("Boşluk");
-        keys_.set_layouts({turkish_letters(), ui::KeyboardLayout::symbols()});
+        keys_.style.done_label = T("Send");
+        keys_.style.space_label = T("Space");
+        keys_.set_layouts({ui::KeyboardLayout::letters(), ui::KeyboardLayout::symbols()});
         keys_.set_bounds({360.0f, 580.0f, 1200.0f, 440.0f});
         keys_.on_text = [this](std::string_view utf8) { draft_.append(utf8); };
         keys_.on_backspace = [this] { pop_utf8(draft_); };
@@ -712,7 +695,7 @@ class Discord final : public app::Concept
         }
     }
 
-    // Signing out needs a second, deliberate choice: focus starts on T("İptal").
+    // Signing out needs a second, deliberate choice: focus starts on T("Cancel").
     void update_logout(const InputFrame &input, app::Feedback &feedback)
     {
         if (input.nav == Direction::left || input.nav == Direction::right)
@@ -782,13 +765,13 @@ class Discord final : public app::Concept
 
         const float cx = card.x + card.w * 0.5f;
         draw_avatar(over, invite.icon_url, cx, card.y + 88, 48, invite.code, invite.guild_name);
-        ui::text(over, fonts.regular, T("PSCord topluluğuna davet edildin"), cx, card.y + 176, 20,
-                 palette::muted, gfx::Align::center);
+        ui::text(over, fonts.regular, T("You've been invited to the PSCord community"), cx,
+                 card.y + 176, 20, palette::muted, gfx::Align::center);
         const float name_w = std::min(520.0f, fonts.semibold.measure(invite.guild_name, 30));
         label(over, fonts.semibold, invite.guild_name, cx - name_w * 0.5f, card.y + 218, 30,
               palette::header, 520);
-        const std::string online = T("%s Çevrimiçi", std::to_string(invite.online));
-        const std::string members = T("%s Üye", std::to_string(invite.members));
+        const std::string online = T("%s Online", std::to_string(invite.online));
+        const std::string members = T("%s Members", std::to_string(invite.members));
         const float online_w = fonts.regular.measure(online, 20);
         const float members_w = fonts.regular.measure(members, 20);
         float x = cx - (18 + online_w + 32 + 18 + members_w) * 0.5f;
@@ -800,8 +783,8 @@ class Discord final : public app::Concept
 
         if (failed)
         {
-            ui::text(over, fonts.regular, T("Buradan katılamadık. Telefonunla okutup katıl:"), cx,
-                     card.y + 314, 20, palette::normal, gfx::Align::center);
+            ui::text(over, fonts.regular, T("We couldn't join from here. Scan it with your phone:"),
+                     cx, card.y + 314, 20, palette::normal, gfx::Align::center);
             draw_qr(over, invite_qr_, invite_qr_size_, {cx - 120, card.y + 340, 240, 240}, 16);
             ui::text(over, fonts.semibold, "discord.gg/" + invite.code, cx, card.y + 616, 22,
                      palette::header, gfx::Align::center);
@@ -814,13 +797,13 @@ class Discord final : public app::Concept
         const bool joined = invite.join == dc::Invite::Join::joined;
         over.rounded_rect(join, 6, joined ? palette::green : palette::blurple);
         ui::text(over, fonts.semibold,
-                 joined ? T("Katıldın!")
-                 : busy ? T("Katılınıyor...")
-                        : T("Sunucuya Katıl"),
+                 joined ? T("Joined!")
+                 : busy ? T("Joining...")
+                        : T("Join Server"),
                  join.x + join.w * 0.5f, join.y + 36, 22, palette::white, gfx::Align::center);
         if (!joined)
-            ui::text(over, fonts.regular, T("Daha Sonra"), later.x + later.w * 0.5f, later.y + 29,
-                     20, invite_focus_ == 1 ? palette::header : palette::muted, gfx::Align::center);
+            ui::text(over, fonts.regular, T("Later"), later.x + later.w * 0.5f, later.y + 29, 20,
+                     invite_focus_ == 1 ? palette::header : palette::muted, gfx::Align::center);
         if (!busy)
             draw_focus_ring(over, invite_focus_ == 0 || joined ? join : later, 6);
     }
@@ -832,19 +815,18 @@ class Discord final : public app::Concept
         const Rect card{960 - 330, 540 - 135, 660, 270};
         over.shadow(card, 12, 48, Color::rgb(0x000000, 0.4f));
         over.rounded_rect(card, 12, palette::chat);
-        ui::text(over, fonts.semibold, T("Çıkış Yap"), card.x + 36, card.y + 66, 30,
-                 palette::header);
-        ui::text(over, fonts.regular, T("Çıkış yapmak istediğine emin misin?"), card.x + 36,
+        ui::text(over, fonts.semibold, T("Log Out"), card.x + 36, card.y + 66, 30, palette::header);
+        ui::text(over, fonts.regular, T("Are you sure you want to log out?"), card.x + 36,
                  card.y + 116, 24, palette::normal);
         over.rounded_rect({card.x, card.y + card.h - 96, card.w, 96}, 12, palette::sidebar);
         over.rounded_rect({card.x, card.y + card.h - 96, card.w, 24}, 0, palette::sidebar);
         const Rect quit{card.x + card.w - 36 - 180, card.y + card.h - 72, 180, 54};
         const Rect cancel{quit.x - 24 - 150, quit.y, 150, 54};
         over.rounded_rect(cancel, 6, logout_focus_ == 0 ? palette::selected : palette::sidebar);
-        ui::text(over, fonts.semibold, T("İptal"), cancel.x + cancel.w * 0.5f, cancel.y + 35, 22,
+        ui::text(over, fonts.semibold, T("Cancel"), cancel.x + cancel.w * 0.5f, cancel.y + 35, 22,
                  palette::header, gfx::Align::center);
         over.rounded_rect(quit, 6, palette::red);
-        ui::text(over, fonts.semibold, T("Çıkış Yap"), quit.x + quit.w * 0.5f, quit.y + 35, 22,
+        ui::text(over, fonts.semibold, T("Log Out"), quit.x + quit.w * 0.5f, quit.y + 35, 22,
                  palette::white, gfx::Align::center);
         draw_focus_ring(over, logout_focus_ == 0 ? cancel : quit, 6);
     }
@@ -977,12 +959,12 @@ class Discord final : public app::Concept
         discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
         label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header, 700);
         const ui::Hint hints[] = {
-            {ui::Button::r2, snap_.voice_muted ? T("Sesi Aç") : T("Sessize Al")},
-            {ui::Button::l2, status.stream         ? T("Yayını Durdur")
-                             : status.stream_armed ? T("Yayını Kapat")
-                                                   : T("Yayınla")},
-            {ui::Button::triangle, T("Ayrıl")},
-            {ui::Button::circle, T("Geri")},
+            {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")},
+            {ui::Button::l2, status.stream         ? T("Stop Streaming")
+                             : status.stream_armed ? T("Stop Stream")
+                                                   : T("Go Live")},
+            {ui::Button::triangle, T("Leave")},
+            {ui::Button::circle, T("Back")},
         };
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
@@ -1068,7 +1050,7 @@ class Discord final : public app::Concept
                     status.stream || status.stream_armed ? palette::white : palette::muted);
         if (status.stream || status.stream_armed)
         {
-            ui::text(list, fonts.semibold, status.stream ? T("CANLI") : T("Yayın hazır"), cx,
+            ui::text(list, fonts.semibold, status.stream ? T("LIVE") : T("Stream ready"), cx,
                      cy - 50, 18, status.stream ? palette::red : palette::green,
                      gfx::Align::center);
         }
@@ -1133,7 +1115,7 @@ class Discord final : public app::Concept
         {
             if (blocks.empty())
                 blocks.emplace_back();
-            blocks.back().spans.push_back({T(" (düzenlendi)"), discord::kEdited, {}, 9999});
+            blocks.back().spans.push_back({T(" (edited)"), discord::kEdited, {}, 9999});
         }
         return rich_.emplace(full, discord::layout_rich(blocks, context_.fonts, width, base, color))
             .first->second;
@@ -1206,13 +1188,13 @@ class Discord final : public app::Concept
         const float left = card.x + 48;
         const float left_w = 640;
         const float mid = left + left_w * 0.5f;
-        ui::text(list, fonts.semibold, T("Tekrar hoş geldin!"), mid, card.y + 96, 36,
-                 palette::header, gfx::Align::center);
-        ui::text(list, fonts.regular, T("Seni tekrar gördüğümüze çok sevindik!"), mid, card.y + 140,
+        ui::text(list, fonts.semibold, T("Welcome back!"), mid, card.y + 96, 36, palette::header,
+                 gfx::Align::center);
+        ui::text(list, fonts.regular, T("We're so excited to see you again!"), mid, card.y + 140,
                  24, palette::interactive, gfx::Align::center);
 
         float y = card.y + 212;
-        ui::text(list, fonts.semibold, T("BİLGİSAYARDAN GİRİŞ YAP"), left, y, 18,
+        ui::text(list, fonts.semibold, T("SIGN IN FROM A COMPUTER"), left, y, 18,
                  palette::interactive);
         const Rect field{left, y + 16, left_w, 72};
         list.rounded_rect(field, 6, palette::rail);
@@ -1222,15 +1204,14 @@ class Discord final : public app::Concept
                      palette::header);
             y = field.y + field.h + 44;
             ui::text(list, fonts.regular,
-                     T("Aynı ağdaki bir bilgisayarda bu adresi tarayıcıya yaz,"), left, y, 22,
+                     T("On a computer on the same network, open this address,"), left, y, 22,
                      palette::interactive);
-            ui::text(list, fonts.regular, T("açılan sayfada e-posta ve şifrenle giriş yap."), left,
+            ui::text(list, fonts.regular, T("then sign in with your email and password."), left,
                      y + 32, 22, palette::interactive);
         }
         else
         {
-            const std::string why =
-                snap_.web_error.empty() ? T("Hazırlanıyor...") : snap_.web_error;
+            const std::string why = snap_.web_error.empty() ? T("Preparing...") : snap_.web_error;
             label(list, fonts.regular, why, field.x + 24, field.y + 46, 24,
                   snap_.web_error.empty() ? palette::muted : palette::red, left_w - 48);
             y = field.y + field.h + 44;
@@ -1240,8 +1221,8 @@ class Discord final : public app::Concept
         if (!snap_.pending_user.empty())
         {
             list.rounded_rect({left, y - 40, left_w, 64}, 6, palette::blurple);
-            ui::text(list, fonts.semibold, T("%s olarak giriş yapılıyor", snap_.pending_user), mid,
-                     y + 2, 24, palette::white, gfx::Align::center);
+            ui::text(list, fonts.semibold, T("Signing in as %s", snap_.pending_user), mid, y + 2,
+                     24, palette::white, gfx::Align::center);
         }
         else if (!snap_.status.empty())
         {
@@ -1264,14 +1245,14 @@ class Discord final : public app::Concept
         }
         else
         {
-            ui::text(list, fonts.regular, T("Hazırlanıyor..."), right_mid, box.y + side * 0.5f + 8,
-                     22, palette::muted, gfx::Align::center);
+            ui::text(list, fonts.regular, T("Preparing..."), right_mid, box.y + side * 0.5f + 8, 22,
+                     palette::muted, gfx::Align::center);
         }
-        ui::text(list, fonts.semibold, T("QR Kodu ile Giriş Yap"), right_mid, box.y + side + 64, 30,
+        ui::text(list, fonts.semibold, T("Log in with QR Code"), right_mid, box.y + side + 64, 30,
                  palette::header, gfx::Align::center);
-        ui::text(list, fonts.regular, T("Anında giriş yapmak için Discord"), right_mid,
+        ui::text(list, fonts.regular, T("Scan this with the Discord mobile"), right_mid,
                  box.y + side + 108, 22, palette::interactive, gfx::Align::center);
-        ui::text(list, fonts.regular, T("mobil uygulamasıyla tara."), right_mid, box.y + side + 140,
+        ui::text(list, fonts.regular, T("app to log in instantly."), right_mid, box.y + side + 140,
                  22, palette::interactive, gfx::Align::center);
     }
 
@@ -1282,13 +1263,13 @@ class Discord final : public app::Concept
         const float bob = std::sin(clock_ * 3.0f) * 8.0f;
         draw_mark(list, 960, 470 + bob, 3.0f, palette::blurple, palette::chat);
         const std::string status =
-            snap_.status.empty() ? std::string(T("Bağlanılıyor...")) : snap_.status;
-        ui::text(list, fonts.semibold, T("BİLİYOR MUYDUN"), 960, 600, 18, palette::muted,
+            snap_.status.empty() ? std::string(T("Connecting...")) : snap_.status;
+        ui::text(list, fonts.semibold, T("DID YOU KNOW"), 960, 600, 18, palette::muted,
                  gfx::Align::center);
         ui::text(list, fonts.regular, status, 960, 644, 26, palette::normal, gfx::Align::center);
         const ui::Hint hints[] = {
-            {ui::Button::cross, T("Yeniden Dene")},
-            {ui::Button::circle, T("Çıkış Yap")},
+            {ui::Button::cross, T("Retry")},
+            {ui::Button::circle, T("Log Out")},
         };
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
@@ -1310,13 +1291,13 @@ class Discord final : public app::Concept
         const float bob = std::sin(clock_ * 3.0f) * 8.0f;
         draw_mark(over, 960, 400 + bob, 3.0f, palette::blurple, palette::chat);
 
-        std::string title = T("Güncellemeler denetleniyor...");
+        std::string title = T("Checking for updates...");
         std::string detail;
         float progress = -1;
         switch (status.phase)
         {
         case update::Phase::downloading:
-            title = T("PSCord %s indiriliyor", status.version);
+            title = T("Downloading PSCord %s", status.version);
             if (status.total > 0)
             {
                 progress = std::min(1.0f, static_cast<float>(status.received) /
@@ -1328,16 +1309,16 @@ class Discord final : public app::Concept
             }
             break;
         case update::Phase::installing:
-            title = T("PSCord %s kuruluyor", status.version);
+            title = T("Installing PSCord %s", status.version);
             progress = 1;
             break;
         case update::Phase::restarting:
-            title = T("Güncelleme tamamlandı, yeniden başlatılıyor");
+            title = T("Update complete, restarting");
             progress = 1;
             break;
         case update::Phase::failed:
             title = T(status.error.c_str());
-            detail = T("Tekrar denemek için X'e bas");
+            detail = T("Press X to try again");
             break;
         default:
             break;
@@ -1361,7 +1342,6 @@ class Discord final : public app::Concept
     enum class Section
     {
         account,
-        language,
         sound,
         about,
         logout,
@@ -1370,15 +1350,12 @@ class Discord final : public app::Concept
 
     static const char *section_name(Section section)
     {
-        constexpr const char *kNames[] = {"Hesabım", "Dil", "Ses ve Kontroller", "Hakkında",
-                                          "Çıkış Yap"};
+        constexpr const char *kNames[] = {"My Account", "Sound & Controls", "About", "Log Out"};
         return T(kNames[static_cast<int>(section)]);
     }
 
     static int section_rows(Section section)
     {
-        if (section == Section::language)
-            return i18n::kLangCount;
         if (section == Section::sound)
             return 4;
         if (section == Section::about)
@@ -1389,16 +1366,7 @@ class Discord final : public app::Concept
     void change_setting(int row, int step, app::Feedback &feedback)
     {
         Settings &settings = context_.settings;
-        const Section section = static_cast<Section>(settings_section_);
-        if (section == Section::language)
-        {
-            if (step != 0)
-                return;
-            settings.language = row;
-            i18n::set_language(static_cast<i18n::Lang>(row));
-            rich_.clear();
-        }
-        else if (row == 0)
+        if (row == 0)
         {
             const int volume =
                 step == 0 ? (settings.ui_volume > 0 ? 0 : 7) : settings.ui_volume + step;
@@ -1444,7 +1412,7 @@ class Discord final : public app::Concept
                 else if (rows > 0)
                 {
                     settings_content_ = true;
-                    settings_row_ = section == Section::language ? context_.settings.language : 0;
+                    settings_row_ = 0;
                     feedback.play(audio::Cue::select);
                 }
             }
@@ -1529,11 +1497,10 @@ class Discord final : public app::Concept
                 focused = row;
             y += 50;
         };
-        group("KULLANICI AYARLARI");
+        group("USER SETTINGS");
         item(Section::account);
         y += 24;
-        group("UYGULAMA AYARLARI");
-        item(Section::language);
+        group("APP SETTINGS");
         item(Section::sound);
         item(Section::about);
         over.line(nav_x + 10, y + 4, nav_x + nav_w - 10, y + 4, 2, palette::divider);
@@ -1543,9 +1510,9 @@ class Discord final : public app::Concept
             draw_focus_ring(over, focused, 6);
 
         const ui::Hint hints[] = {
-            {ui::Button::cross, T("Seç")},
-            {ui::Button::circle, T("Geri")},
-            {ui::Button::options, T("Kapat")},
+            {ui::Button::cross, T("Select")},
+            {ui::Button::circle, T("Back")},
+            {ui::Button::options, T("Close")},
         };
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
@@ -1575,37 +1542,16 @@ class Discord final : public app::Concept
                   w - 200);
             const Rect field{card.x + 24, card.y + 196, card.w - 48, 80};
             over.rounded_rect(field, 8, palette::sidebar);
-            ui::text(over, fonts.semibold, T("KULLANICI ADI"), field.x + 20, field.y + 30, 15,
+            ui::text(over, fonts.semibold, T("USERNAME"), field.x + 20, field.y + 30, 15,
                      palette::muted);
             label(over, fonts.regular, snap_.me, field.x + 20, field.y + 62, 22, palette::header,
                   field.w - 40);
             break;
         }
-        case Section::language:
-        {
-            ui::text(over, fonts.regular, T("Uygulamanın dilini seç."), x, y + 10, 20,
-                     palette::muted);
-            y += 40;
-            for (int i = 0; i < i18n::kLangCount; ++i)
-            {
-                const Rect row{x, y, w, 64};
-                const bool chosen = settings.language == i;
-                over.rounded_rect(row, 8, chosen ? palette::selected : palette::sidebar);
-                over.circle(row.x + 36, row.y + 32, 12, chosen ? palette::white : palette::muted);
-                over.circle(row.x + 36, row.y + 32, chosen ? 6.0f : 9.0f,
-                            chosen ? palette::blurple : palette::sidebar);
-                ui::text(over, fonts.semibold, i18n::language_name(static_cast<i18n::Lang>(i)),
-                         row.x + 68, row.y + 40, 22, palette::header);
-                if (settings_content_ && settings_row_ == i)
-                    draw_focus_ring(over, row, 8);
-                y += 76;
-            }
-            break;
-        }
         case Section::sound:
         {
-            const char *names[] = {"Arayüz sesleri", "Titreşim", "Işık çubuğu",
-                                   "Onay için O, geri için X"};
+            const char *names[] = {"Interface sounds", "Rumble", "Light bar",
+                                   "O to confirm, X to go back"};
             const bool flags[] = {settings.ui_volume > 0, settings.haptics, settings.light_bar,
                                   settings.swap_confirm};
             for (int i = 0; i < 4; ++i)
@@ -1646,13 +1592,13 @@ class Discord final : public app::Concept
             ui::text(over, fonts.semibold, "PSCord", card.x + 184, card.y + 88, 32,
                      palette::header);
             ui::text(over, fonts.regular,
-                     std::string(T("Sürüm")) + " " + (version_.empty() ? "-" : version_),
+                     std::string(T("Version")) + " " + (version_.empty() ? "-" : version_),
                      card.x + 184, card.y + 126, 22, palette::normal);
-            ui::text(over, fonts.regular, T("Güncellemeler uygulama açılırken otomatik kurulur."),
+            ui::text(over, fonts.regular, T("Updates install automatically when the app opens."),
                      card.x + 184, card.y + 160, 18, palette::muted);
             const Rect join{x, y + 224, w, 88};
             over.rounded_rect(join, 12, palette::sidebar);
-            ui::text(over, fonts.semibold, T("Topluluğa katıl"), join.x + 24, join.y + 36, 22,
+            ui::text(over, fonts.semibold, T("Join the community"), join.x + 24, join.y + 36, 22,
                      palette::header);
             ui::text(over, fonts.regular, T("discord.gg/wfTch3qUa6"), join.x + 24, join.y + 66, 18,
                      palette::blurple);
@@ -1660,12 +1606,12 @@ class Discord final : public app::Concept
                 draw_focus_ring(over, join, 12);
             const Rect coffee{x, y + 336, w, 248};
             over.rounded_rect(coffee, 12, palette::sidebar);
-            ui::text(over, fonts.semibold, T("Bir kahve ısmarla"), coffee.x + 24, coffee.y + 48, 22,
+            ui::text(over, fonts.semibold, T("Buy me a coffee"), coffee.x + 24, coffee.y + 48, 22,
                      palette::header);
             ui::text(over, fonts.regular, T("buymeacoffee.com/desstann"), coffee.x + 24,
                      coffee.y + 84, 18, palette::blurple);
-            ui::text(over, fonts.regular, T("Beğendiysen telefonunla okut."), coffee.x + 24,
-                     coffee.y + 124, 18, palette::muted);
+            ui::text(over, fonts.regular, T("If you like it, scan this with your phone."),
+                     coffee.x + 24, coffee.y + 124, 18, palette::muted);
             if (coffee_qr_.empty())
                 coffee_qr_ = encode_qr("https://buymeacoffee.com/desstann", coffee_qr_size_);
             if (coffee_qr_size_ > 0)
@@ -1767,7 +1713,7 @@ class Discord final : public app::Concept
         if (dms)
         {
             list.rounded_rect({x + 16, 15, w - 32, 42}, 6, palette::rail);
-            ui::text(list, fonts.regular, T("Sohbet bul ya da başlat"), x + 28, 43, 20,
+            ui::text(list, fonts.regular, T("Find or start a conversation"), x + 28, 43, 20,
                      palette::muted);
         }
         else
@@ -1813,7 +1759,7 @@ class Discord final : public app::Concept
         y = top - offset;
         if (dms)
         {
-            ui::text(list, fonts.semibold, T("DİREKT MESAJLAR"), x + 24, y + 30, 18,
+            ui::text(list, fonts.semibold, T("DIRECT MESSAGES"), x + 24, y + 30, 18,
                      palette::muted);
             y += 44;
         }
@@ -1927,9 +1873,9 @@ class Discord final : public app::Concept
             list.rounded_rect({x + 22 + 8.0f * static_cast<float>(bar), y + 44 - bh, 5, bh}, 2,
                               tone);
         }
-        const char *title = connected ? T("Ses Bağlandı")
-                            : failed  ? T("Ses Bağlantısı Kesildi")
-                                      : T("Bağlanıyor");
+        const char *title = connected ? T("Voice Connected")
+                            : failed  ? T("Voice Disconnected")
+                                      : T("Connecting");
         ui::text(list, fonts.semibold, title, x + 56, y + 44, 22, tone);
 
         std::string where;
@@ -1963,7 +1909,7 @@ class Discord final : public app::Concept
         const float button_x = x + layout::sidebar_w - 16 - button_w;
         label(list, fonts.semibold, snap_.me, x + 80, cy - 4, 22, palette::header,
               button_x - (x + 80) - 12);
-        ui::text(list, fonts.regular, T("Çevrim içi"), x + 80, cy + 24, 18, palette::muted);
+        ui::text(list, fonts.regular, T("Online"), x + 80, cy + 24, 18, palette::muted);
         ui::draw_button(list, fonts, glyphs, ui::Button::options, button_x, cy, 28);
     }
 
@@ -1971,12 +1917,12 @@ class Discord final : public app::Concept
     {
         const auto &fonts = context_.fonts;
         const ui::Hint hints[] = {
-            {ui::Button::cross, T("Aç")},
-            {ui::Button::circle, T("Geri")},
-            {ui::Button::l1, T("Sunucu"), ui::Button::r1},
-            {ui::Button::square, T("Mesaj")},
-            {ui::Button::options, T("Ayarlar")},
-            {ui::Button::triangle, T("Sesten Ayrıl")},
+            {ui::Button::cross, T("Open")},
+            {ui::Button::circle, T("Back")},
+            {ui::Button::l1, T("Server"), ui::Button::r1},
+            {ui::Button::square, T("Message")},
+            {ui::Button::options, T("Settings")},
+            {ui::Button::triangle, T("Leave Voice")},
         };
         const int hint_count = snap_.voice_channel_id.empty() ? 5 : 6;
         ui::HintLayout hint_layout;
@@ -2036,10 +1982,10 @@ class Discord final : public app::Concept
         if (!open)
         {
             draw_mark(list, center, 470, 3.0f, palette::selected, palette::chat);
-            ui::text(list, fonts.semibold, T("Bir kanal seç"), center, 600, 32, palette::header,
+            ui::text(list, fonts.semibold, T("Pick a channel"), center, 600, 32, palette::header,
                      gfx::Align::center);
-            ui::text(list, fonts.regular, T("Soldan bir sunucu ve kanal seçip aç."), center, 644,
-                     24, palette::muted, gfx::Align::center);
+            ui::text(list, fonts.regular, T("Choose a server and a channel on the left."), center,
+                     644, 24, palette::muted, gfx::Align::center);
             return;
         }
         if (in_post_list())
@@ -2060,12 +2006,12 @@ class Discord final : public app::Concept
         const std::vector<dc::ForumPost> &all = forum.posts;
         if (all.empty())
         {
-            const char *line = snap_.loading_posts           ? "Gönderiler yükleniyor..."
-                               : snap_.channel_error.empty() ? "Bu forumda henüz gönderi yok."
+            const char *line = snap_.loading_posts           ? "Loading posts..."
+                               : snap_.channel_error.empty() ? "This forum has no posts yet."
                                                              : nullptr;
             discord::draw_channel_icon(list, forum.type, false, center - 48, 470, 96,
                                        palette::selected);
-            ui::text(list, fonts.semibold, T("Forum gönderileri"), center, 600, 32, palette::header,
+            ui::text(list, fonts.semibold, T("Forum posts"), center, 600, 32, palette::header,
                      gfx::Align::center);
             ui::text(list, fonts.regular, line ? T(line) : snap_.channel_error, center, 644, 24,
                      palette::muted, gfx::Align::center);
@@ -2099,7 +2045,7 @@ class Discord final : public app::Concept
                 foot += (foot.empty() ? "" : " · ") + day_label(p.timestamp);
             if (p.message_count > 0)
                 foot +=
-                    (foot.empty() ? "" : " · ") + T("%s yanıt", std::to_string(p.message_count));
+                    (foot.empty() ? "" : " · ") + T("%s replies", std::to_string(p.message_count));
             if (!foot.empty())
                 label(list, fonts.regular, foot, row.x + 24, row.y + 104, 18, palette::muted,
                       row.w - 48);
@@ -2108,7 +2054,7 @@ class Discord final : public app::Concept
         }
         if (count > fits)
         {
-            ui::text(list, fonts.regular, T("%s gönderi", std::to_string(count)), right - 36,
+            ui::text(list, fonts.regular, T("%s posts", std::to_string(count)), right - 36,
                      1080 - 28, 18, palette::muted, gfx::Align::right);
         }
     }
@@ -2155,22 +2101,22 @@ class Discord final : public app::Concept
             switch (m.type)
             {
             case 7:
-                what = T(" sunucuya katıldı.");
+                what = T(" joined the server.");
                 break;
             case 6:
-                what = T(" bu kanala bir mesaj sabitledi.");
+                what = T(" pinned a message to this channel.");
                 break;
             case 8:
             case 9:
             case 10:
             case 11:
-                what = T(" sunucuya takviye yaptı!");
+                what = T(" boosted the server!");
                 break;
             case 18:
-                what = T(" bir alt başlık başlattı: ") + m.content;
+                what = T(" started a thread: ") + m.content;
                 break;
             default:
-                what = m.content.empty() ? T(" bir işlem yaptı.") : " " + m.content;
+                what = m.content.empty() ? T(" did something.") : " " + m.content;
                 break;
             }
             if (list)
@@ -2281,7 +2227,7 @@ class Discord final : public app::Concept
             if (s.url.empty())
             {
                 if (list)
-                    label(*list, fonts.regular, "[Çıkartma: " + s.name + "]", x, cy + 26, 22,
+                    label(*list, fonts.regular, "[Sticker: " + s.name + "]", x, cy + 26, 22,
                           palette::muted, width);
                 cy += 36;
                 continue;
@@ -2488,8 +2434,8 @@ class Discord final : public app::Concept
 
         if (snap_.loading_messages && snap_.messages.empty())
         {
-            ui::text(list, fonts.regular, T("Mesajlar yükleniyor..."), center, 540, 24,
-                     palette::muted, gfx::Align::center);
+            ui::text(list, fonts.regular, T("Loading messages..."), center, 540, 24, palette::muted,
+                     gfx::Align::center);
             return;
         }
         if (!snap_.channel_error.empty())
@@ -2545,7 +2491,7 @@ class Discord final : public app::Concept
             discord::draw_channel_icon(list, open.type, open.rules, x + 21, y, 60, palette::header);
         }
         y += 100;
-        const std::string title = dm ? open.name : T("%s kanalına hoş geldin!", open.name);
+        const std::string title = dm ? open.name : T("Welcome to #%s!", open.name);
         float tx = x;
         if (!dm)
         {
@@ -2553,8 +2499,9 @@ class Discord final : public app::Concept
             tx += 48;
         }
         label(list, fonts.semibold, title, tx, y, 40, palette::header, chat_right() - tx - 24);
-        const std::string sub = dm ? T("%s ile olan direkt mesaj geçmişinin başlangıcı.", open.name)
-                                   : T("Bu, #%s kanalının başlangıcı.", open.name);
+        const std::string sub =
+            dm ? T("This is the beginning of your direct message history with %s.", open.name)
+               : T("This is the start of the #%s channel.", open.name);
         label(list, fonts.regular, sub, x, y + 44, 24, palette::muted, chat_right() - x - 24);
     }
 
@@ -2595,8 +2542,8 @@ class Discord final : public app::Concept
                         30);
         rx -= glyph_w + 16;
 
-        const std::string hint = is_dm(open) ? T("@%s kullanıcısına mesaj gönder", open.name)
-                                             : T("#%s kanalına mesaj gönder", open.name);
+        const std::string hint =
+            is_dm(open) ? T("Message @%s", open.name) : T("Message #%s", open.name);
         label(list, fonts.regular, hint, box.x + 72, cy + 9, 24, palette::placeholder,
               rx - box.x - 72);
     }
@@ -2664,7 +2611,7 @@ class Discord final : public app::Concept
         const Rect box{360, 452, 1200, 96};
         over.rounded_rect(box, 12, palette::input);
         over.bordered_rect(box, 12, palette::clear, 2, palette::blurple);
-        const std::string shown = draft_.empty() ? std::string(T("Mesajını yaz...")) : draft_;
+        const std::string shown = draft_.empty() ? std::string(T("Type your message...")) : draft_;
         const float tail = fonts.regular.measure(shown, 28);
         const float scroll = std::max(0.0f, tail - (box.w - 64));
         over.push_clip({box.x + 16, box.y, box.w - 32, box.h});

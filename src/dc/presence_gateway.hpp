@@ -36,6 +36,21 @@ void start_background_gateway(std::function<std::string()> token,
 void set_stream_target(const std::string &guild_id, const std::string &channel_id,
                        const std::string &session_id, const std::string &user_id);
 
+// Discord only accepts STREAM_CREATE from a gateway session that owns a voice
+// state in the channel. Before Go Live the daemon sends OP 4 on its own
+// connection; Discord answers with a fresh voice endpoint and token, which the
+// daemon feeds back into the voice engine so background audio stays connected.
+struct VoiceRejoin
+{
+    std::string endpoint;
+    std::string token;
+    std::string session_id;
+    std::string server_id;
+    std::string channel_id;
+    std::string user_id;
+};
+void set_voice_rejoin(std::function<void(const VoiceRejoin &)> handler);
+
 // Streaming quality; defaults are 720p30 at 6 Mbps. The Game Base card picks
 // one of the four presets (720p30, 720p60, 1080p30, 1080p60) without touching
 // the stream that is already running.

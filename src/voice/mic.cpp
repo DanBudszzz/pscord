@@ -71,7 +71,7 @@ bool Mic::open(std::string &error)
             }
         }
     }
-    error = i18n::T("Mikrofon bulunamadı");
+    error = i18n::T("No microphone found");
     return false;
 }
 
