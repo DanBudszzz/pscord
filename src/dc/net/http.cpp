@@ -10,6 +10,7 @@
 #include <strings.h>
 
 #include "dc/net/tls.hpp"
+#include "dc/net/utc_clock.hpp"
 
 namespace dc::net
 {
@@ -118,6 +119,7 @@ Response request(const std::string &method, const std::string &url, const Header
     }
     res.status = std::atoi(raw.c_str() + raw.find(' ') + 1);
     std::string head = raw.substr(0, head_end);
+    sync_utc_from_http_date(head);
     std::string payload = raw.substr(head_end + 4);
     bool chunked = false;
     size_t line = 0;

@@ -39,6 +39,7 @@ sources=(
     "$root/src/dc/net/dns.cpp"
     "$root/src/dc/net/http.cpp"
     "$root/src/dc/net/tls.cpp"
+    "$root/src/dc/net/utc_clock.cpp"
     "$root/src/dc/net/websocket.cpp"
     "$root/src/dc/presence.cpp"
     "$root/src/dc/presence_gateway.cpp"

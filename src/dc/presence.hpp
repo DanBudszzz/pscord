@@ -49,7 +49,8 @@ std::string icon_asset(const std::string &title_id, const std::string &user_toke
 // activity so the icon appears without waiting for a game change.
 bool take_icon_update();
 
-// Milliseconds since the Unix epoch (the activity timestamp Discord shows).
+// Milliseconds since the Unix epoch, corrected by Discord's Date header, for
+// the timestamp Discord renders as the elapsed time.
 std::int64_t now_ms();
 
 } // namespace dc::presence

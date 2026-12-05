@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "dc/net/http.hpp"
+#include "dc/net/utc_clock.hpp"
 #include "third_party/yyjson/yyjson.h"
 
 extern "C" int sceKernelGetAppInfo(pid_t pid, void *info);
@@ -36,11 +37,11 @@ namespace
 {
 
 // Rich Presence with a game icon needs a Discord application and a public
-// host that serves <icon_base>/icon/<TITLE_ID>.png (the ps5-discord-ng
-// icon-worker is one). Discord's media proxy fetches that URL; the console
-// never contacts Sony. Leave both empty for name-only presence.
-constexpr const char *kApplicationId = "";
-constexpr const char *kIconBase = "";
+// host that serves <icon_base>/icon/<TITLE_ID>.png. These are ps5-discord-ng's
+// public application and icon worker (the same values that project ships), so
+// icons work out of the box; replace both with your own to stop sharing them.
+constexpr const char *kApplicationId = "1578099828519469197";
+constexpr const char *kIconBase = "https://ps5-discord-ng-icons.mcdoogledude.workers.dev";
 
 constexpr const char *kUserAgent = "PSCord";
 
@@ -480,8 +481,9 @@ bool take_icon_update()
 
 std::int64_t now_ms()
 {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    // Discord's clock, not the console's: a drifted PS5 clock makes the start
+    // timestamp land in the future and Discord then shows 0:00 forever.
+    return net::utc_now_ms();
 }
 
 std::string update_payload(const Game &game, std::int64_t started_ms, const std::string &icon)

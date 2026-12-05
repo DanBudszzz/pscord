@@ -7,6 +7,7 @@
 
 #include <cstring>
 
+#include "dc/net/utc_clock.hpp"
 #include "dc/util/base64.hpp"
 
 namespace dc::net
@@ -65,6 +66,9 @@ bool WebSocket::connect(const std::string &url, const Headers &headers)
         error_ = "handshake: " + head.substr(0, head.find("\r\n"));
         return false;
     }
+    // The gateway is the first host we talk to, and its Date header is what
+    // keeps the activity timer honest when the console clock has drifted.
+    sync_utc_from_http_date(head);
     close_code_ = 0;
     pending_.clear();
     return true;

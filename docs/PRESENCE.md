@@ -88,20 +88,30 @@ app link lost
 
 ## Game icons
 
-Name-only presence works with no setup. An icon additionally needs:
+Icons work with no setup: PSCord registers the game's icon with Discord on
+first sight, using ps5-discord-ng's public application and icon worker (the
+same values that project ships), and re-sends the activity once Discord has
+the asset.
 
-1. a Discord application (Developer Portal) whose **Application ID** the
-   activity carries;
+What that path needs:
+
+1. a Discord application whose **Application ID** the activity carries — the
+   shared default is `1578099828519469197`;
 2. a public HTTPS host that answers `GET /icon/<TITLE_ID>.png` with the game
-   icon. ps5-discord-ng's [`icon-worker/`](https://github.com/geodox/ps5-discord-ng/tree/main/icon-worker)
+   icon — the shared default is
+   `https://ps5-discord-ng-icons.mcdoogledude.workers.dev`; ps5-discord-ng's
+   [`icon-worker/`](https://github.com/geodox/ps5-discord-ng/tree/main/icon-worker)
    is a small Cloudflare Worker that looks the title up in the public PSN
-   catalog; any equivalent host works.
+   catalog, and any equivalent host works;
 3. the two constants at the top of `src/dc/presence.cpp`:
 
    ```cpp
-   constexpr const char *kApplicationId = "123456789012345678";
-   constexpr const char *kIconBase = "https://icons.example.com";
+   constexpr const char *kApplicationId = "1578099828519469197";
+   constexpr const char *kIconBase = "https://ps5-discord-ng-icons.mcdoogledude.workers.dev";
    ```
+
+Replace both with your own application and host to stop sharing the community
+ones. Leaving either empty sends name-only presence.
 
 On first sight of a title, PSCord registers
 `<kIconBase>/icon/<TITLE_ID>.png` through Discord's
@@ -110,8 +120,16 @@ caches the returned `mp:external/…` asset, and re-sends the activity once the
 icon is ready. Discord's media proxy fetches the icon; the console itself
 never contacts Sony.
 
-Leaving both constants empty (the default) keeps presence name-only and makes
-no extra HTTP requests.
+## The play timer
+
+Discord renders the elapsed time itself from `timestamps.start`. A PS5 whose
+clock has drifted (no NTP between boots, a manual time change) sends a start
+in the future, and Discord then shows `0:00` and never counts up.
+
+PSCord corrects this: every Discord handshake carries the server's UTC time in
+its `Date` header, `src/dc/net/utc_clock.cpp` stores the difference from the
+console clock, and every presence timestamp is sent in Discord's time. The
+offset is logged only when it is large enough to matter.
 
 ## Debugging
 
