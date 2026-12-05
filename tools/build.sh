@@ -101,11 +101,12 @@ mapfile -d '' -t source_paths < <(
 )
 sources=()
 for source in "${source_paths[@]}"; do
-    # Capture and Go Live belong to the background daemon: their sources call
-    # payload-only kernel APIs and are linked in tools/build-bg-voice.sh. The
-    # presence gateway drives them, so it is daemon-only too.
+    # Capture, Go Live and the Game Base card belong to the background daemon:
+    # their sources call payload-only kernel APIs and are linked in
+    # tools/build-bg-voice.sh. The presence gateway drives them, so it is
+    # daemon-only too.
     case "${source#"$root/"}" in
-        src/stream/* | src/dc/presence_gateway.cpp) continue ;;
+        src/stream/* | src/gamebase/* | src/dc/presence_gateway.cpp) continue ;;
     esac
     sources+=("${source#"$root/"}")
 done

@@ -91,6 +91,16 @@ published; the RTP packetizer, SRTP framing, DAVE wrapper and session driver
 were rewritten in C++ on this project's websocket, libdave and libsodium
 layers, and are covered by host unit tests.
 
+## Game Base card
+
+`src/gamebase/` is ported from ps5-discord-ng's `src/hbc_patch.c`,
+`src/hermes_ui.c`, `src/hermes_cave.c`, `src/kmem_lock.c` and their helpers,
+Copyright (c) 2026 geodox, MIT licence, via the `DanBudszzz/ps5-discord-ng`
+fork. The HBC v89 patcher and the position-independent Hermes cave are adapted
+as published; the SceShellUI installer, opt-in lifecycle, loopback HTTP API and
+daemon integration were rewritten for PSCord. The feature is disabled by
+default and documented in `docs/GAMEBASE.md`.
+
 ## OpenGL runtime
 
 The PS5 build statically links the

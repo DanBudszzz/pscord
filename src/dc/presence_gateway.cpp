@@ -124,10 +124,20 @@ struct StreamState
     dc::stream::Options options;
     bool want_start = false;
     bool auto_start = false;
+    int preset = 0;
     unsigned viewers = 0;
 };
 
 StreamState g_stream;
+
+// The card's four choices. Index 0 is the default the daemon already used.
+const dc::stream::Options kPresets[] = {
+    {1280, 720, 30, 6000000, 128000},
+    {1280, 720, 60, 8000000, 128000},
+    {1920, 1080, 30, 10000000, 128000},
+    {1920, 1080, 60, 12000000, 128000},
+};
+constexpr int kPresetCount = int(sizeof(kPresets) / sizeof(kPresets[0]));
 
 constexpr int kStreamStartTimeoutS = 15;
 constexpr int kStreamPingS = 20;
@@ -564,6 +574,27 @@ void set_stream_options(const dc::stream::Options &options)
     g_stream.options = options;
 }
 
+void set_stream_preset(int index)
+{
+    if (index < 0)
+    {
+        index = 0;
+    }
+    if (index >= kPresetCount)
+    {
+        index = kPresetCount - 1;
+    }
+    std::lock_guard<std::mutex> hold(g_stream.mu);
+    g_stream.preset = index;
+    g_stream.options = kPresets[index];
+}
+
+int stream_preset()
+{
+    std::lock_guard<std::mutex> hold(g_stream.mu);
+    return g_stream.preset;
+}
+
 void request_stream(bool start)
 {
     std::lock_guard<std::mutex> hold(g_stream.mu);
@@ -596,6 +627,8 @@ StreamSummary stream_summary()
         std::lock_guard<std::mutex> hold(g_stream.mu);
         out.armed = g_stream.auto_start;
         out.viewers = g_stream.viewers;
+        out.in_call = !g_stream.voice_session.empty() && !g_stream.channel_id.empty();
+        out.preset = g_stream.preset;
     }
     return out;
 }

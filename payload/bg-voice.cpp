@@ -12,6 +12,9 @@
 #include "audio/stream_ring.hpp"
 #include "dc/net/tls.hpp"
 #include "dc/presence_gateway.hpp"
+#include "gamebase/gamebase.h"
+#include "gamebase/gamebase_api.h"
+#include "gamebase/kmem_lock.h"
 #include "platform/ps5/audio_out.hpp"
 #include "stream/stream_session.hpp"
 
@@ -455,9 +458,40 @@ std::string handle(const std::string& line) {
         log_line("leave");
         return "OK";
     }
+    if (parts[0] == "GAMEBASE") {
+        const std::string sub = parts.size() > 1 ? parts[1] : "STATUS";
+        if (sub == "ON") {
+            if (!gamebase::set_enabled(true)) {
+                return "ERR cannot write /data/ps5discord/gamebase.on";
+            }
+            log_line("gamebase enabled");
+        } else if (sub == "OFF") {
+            gamebase::set_enabled(false);
+            log_line("gamebase disabled");
+        } else if (sub == "RESTART" && parts.size() > 2) {
+            const char* path = "/data/ps5discord/gamebase.restart";
+            if (parts[2] == "ON") {
+                FILE* file = std::fopen(path, "w");
+                if (!file) {
+                    return "ERR cannot write gamebase.restart";
+                }
+                std::fputs("allow one SceShellUI restart\n", file);
+                std::fclose(file);
+            } else {
+                ::unlink(path);
+            }
+        }
+        const auto status = gamebase::status();
+        std::ostringstream out;
+        out << "OK enabled=" << (status.enabled ? 1 : 0)
+            << " installed=" << (status.installed ? 1 : 0) << " pid=" << status.pid
+            << " patches=" << status.patches << " restart=" << (status.restart_armed ? 1 : 0);
+        return out.str();
+    }
     if (parts[0] == "QUIT") {
         // Stop the capture and UDP socket before exiting; the stream closes
         // itself on Discord when the gateway session ends.
+        gamebase::stop();
         dc::presence::request_stream(false);
         dc::stream::Session::instance().stop();
         // Close the audio ports before exiting. Killing this process while a
@@ -558,6 +592,9 @@ void kill_stragglers(const char* prefix) {
 
 int main() {
     ::mkdir("/data/ps5discord", 0777);
+    // The SDK's kernel read/write primitives share one unlocked pipe. Take the
+    // process-wide lock before the stream, pump and Game Base threads exist.
+    kmem_lock_enable();
     ::signal(SIGPIPE, SIG_IGN); // the relay peer can vanish mid-send
     const pid_t previous = logged_pid();
     g_log = std::fopen(kLogPath, "a");
@@ -613,6 +650,19 @@ int main() {
     dc::presence::start_background_gateway(
         presence_token, [] { return g_link.load(std::memory_order_relaxed) >= 0; });
 
+    // The Game Base card is opt-in: it patches the system shell, so the thread
+    // stays idle until /data/ps5discord/gamebase.on exists. A one-time shell
+    // restart happens only while the app and a call are both idle, and only
+    // when gamebase.restart also exists.
+    gamebase::start(
+        [] {
+            if (g_link.load(std::memory_order_relaxed) >= 0) {
+                return true;
+            }
+            const auto stream = dc::presence::stream_summary();
+            return stream.in_call || stream.active;
+        });
+
     const int server = ::socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     ::setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -664,12 +714,19 @@ int main() {
             }
             line.append(buf, size_t(n));
         }
+        const std::string raw = line;
         const auto nl = line.find('\n');
         if (nl != std::string::npos) {
             line.resize(nl);
         }
         while (!line.empty() && line.back() == '\r') {
             line.pop_back();
+        }
+        // The Game Base card is a browser-style client: the same loopback
+        // listener answers GET/POST /api/* and the line protocol answers the app.
+        if (line.rfind("GET ", 0) == 0 || line.rfind("POST ", 0) == 0) {
+            gamebase::handle_http(fd, raw);
+            continue;
         }
         if (line == "LINK") {
             // Presence ownership. The socket stays open; link_reader watches

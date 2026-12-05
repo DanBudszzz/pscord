@@ -23,6 +23,7 @@ gateway session and reports the game once the app is gone
 | Game detection + activity payload | `src/dc/presence.cpp` | yes (shared by app and daemon) |
 | Presence-only gateway | `src/dc/presence_gateway.cpp` | yes (runs in the daemon) |
 | Go Live signalling, capture, RTP/SRTP/DAVE | `src/dc/presence_gateway.cpp`, `src/stream/` | yes (daemon-owned) |
+| Game Base Go Live card (opt-in) | `src/gamebase/` | yes (daemon-owned) |
 | User-token handoff and storage | `AUTH` in `payload/bg-voice.cpp` | yes (token persisted for the daemon) |
 | Voice media (Opus, DAVE, mic, mix) | `src/voice/engine.cpp` | yes |
 | Channels, DMs, friends, the UI | `src/dc/client.cpp`, `src/concepts/` | **no** — dies with the app |
@@ -88,19 +89,20 @@ AGPL-3.0-or-later; it was consulted for behaviour, not copied.
 
 "Accessible from Game Base" has two honest interpretations:
 
-- **A card or button in the Game Base UI.** `ps5-discord-ng` does this by
-  patching the Game Base title's React Native bundle at runtime: it finds the
-  `rnps-action-cards` HBC module in memory and rewrites the More module factory
-  (`src/hbc_patch.h`, `src/hermes_ui.c`), which is firmware- and
-  revision-specific and touches a system title. A payload can do it; an app
-  cannot. High risk, high reward, console-only verification.
+- **A card or button in the Game Base UI.** Implemented in `src/gamebase/` by
+  patching the Game Base title's React Native bundle at runtime: the daemon
+  hooks `libhermes-0.11.sprx`, finds the `rnps-action-cards` HBC module in
+  memory and rewrites the More module factory. It touches a system title, so it
+  is **off by default** and documented in `docs/GAMEBASE.md`; a payload can do
+  it, an app cannot.
 - **PSCord's own panel reachable while a game runs.** This needs Milestone 2:
   once the session lives in the core, the app is only a view. Opening it over
   the game is still a title switch on this console, so this alone does not put
   PSCord inside Game Base.
 
-Neither is attempted here. The order is deliberate: presence and voice are
-already useful, the core makes them durable, and Game Base is the last layer.
+The card is implemented but opt-in; the panel interpretation still needs
+Milestone 2. The order is deliberate: presence and voice are already useful,
+the core makes them durable, and Game Base is the last layer.
 
 ## What is verified where
 

@@ -36,8 +36,12 @@ void start_background_gateway(std::function<std::string()> token,
 void set_stream_target(const std::string &guild_id, const std::string &channel_id,
                        const std::string &session_id, const std::string &user_id);
 
-// Streaming quality; defaults are 720p30 at 6 Mbps.
+// Streaming quality; defaults are 720p30 at 6 Mbps. The Game Base card picks
+// one of the four presets (720p30, 720p60, 1080p30, 1080p60) without touching
+// the stream that is already running.
 void set_stream_options(const dc::stream::Options &options);
+void set_stream_preset(int index);
+int stream_preset();
 
 // Asks for a stream to start (true) or stop (false). A start waits until the
 // gateway has both STREAM_CREATE and STREAM_SERVER_UPDATE.
@@ -51,6 +55,8 @@ struct StreamSummary
 {
     bool armed = false; // auto-start armed
     bool active = false;
+    bool in_call = false; // the daemon knows a voice channel to publish to
+    int preset = 0;
     dc::stream::Phase phase = dc::stream::Phase::idle;
     bool dave = false;
     unsigned fps = 0;

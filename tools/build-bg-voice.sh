@@ -20,6 +20,7 @@ dave="$root/.deps/dave"
 build="$root/build/bg-voice"
 rm -rf "$build"
 mkdir -p "$build" "$(dirname "$out")"
+bash "$root/tools/build-gamebase-cave.sh" "$root/build/gamebase"
 
 stub_cc=${PS5_CLANG:-clang}
 "$stub_cc" --target=x86_64-pc-freebsd -fPIC -shared -nostdlib -fuse-ld=lld \
@@ -27,7 +28,8 @@ stub_cc=${PS5_CLANG:-clang}
     "$root/tools/stubs/libSceAudioIn.c"
 
 flags=(-std=c++20 -O2 -Wall -Wextra -fexceptions -frtti
-    -I"$root/src" -I"$dave/include" -I"$pacbrew/include" -I"$pacbrew/include/opus")
+    -I"$root/src" -I"$root/build/gamebase" -I"$dave/include"
+    -I"$pacbrew/include" -I"$pacbrew/include/opus")
 
 sources=(
     "$root/payload/bg-voice.cpp"
@@ -51,6 +53,12 @@ sources=(
     "$root/src/stream/srtp_frame.cpp"
     "$root/src/stream/stream_dave.cpp"
     "$root/src/stream/stream_session.cpp"
+    "$root/src/gamebase/gamebase.cpp"
+    "$root/src/gamebase/gamebase_api.cpp"
+    "$root/src/gamebase/gamebase_install.c"
+    "$root/src/gamebase/hbc_patch.c"
+    "$root/src/gamebase/hermes_ui.c"
+    "$root/src/gamebase/kmem_lock.c"
     "$root/src/third_party/yyjson/yyjson.c"
 )
 
@@ -59,7 +67,8 @@ for source in "${sources[@]}"; do
     object="$build/$(basename "$source").o"
     if [[ $source == *.c ]]; then
         # Vendored C (yyjson, the capture/log modules) is compiled as published.
-        "$cc" -std=c11 -O2 -w -I"$root/src" -I"$pacbrew/include" -I"$pacbrew/include/opus" \
+        "$cc" -std=c11 -O2 -w -I"$root/src" -I"$root/build/gamebase" \
+            -I"$pacbrew/include" -I"$pacbrew/include/opus" \
             -c "$source" -o "$object"
     else
         "$cxx" "${flags[@]}" -c "$source" -o "$object"
@@ -67,7 +76,17 @@ for source in "${sources[@]}"; do
     objects+=("$object")
 done
 
-"$cxx" "${flags[@]}" -o "$out" "${objects[@]}" \
+# Every SDK kernel read/write entry point goes through kmem_lock.c.
+kernel_wraps=()
+for symbol in mdbg_copyout kernel_proc_copyin kernel_get_vmem_protection \
+              kernel_set_vmem_protection kernel_mprotect kernel_dynlib_handle \
+              kernel_dynlib_resolve kernel_dynlib_mapbase_addr kernel_get_fw_version \
+              kernel_get_ucred_authid kernel_set_ucred_authid kernel_get_ucred_caps \
+              kernel_set_ucred_caps; do
+    kernel_wraps+=("-Wl,--wrap=$symbol")
+done
+
+"$cxx" "${flags[@]}" -o "$out" "${objects[@]}" "${kernel_wraps[@]}" \
     -Wl,--start-group \
     "$dave/libdave.a" \
     "$pacbrew/lib/libssl.a" "$pacbrew/lib/libcrypto.a" \
@@ -76,6 +95,6 @@ done
     -Wl,--end-group \
     "$build/libSceAudioIn.so" \
     -lSceAudioOut -lSceUserService -lSceSystemService -lSceNet -lSceSsl \
-    -pthread
+    -lkernel_sys -pthread
 
 echo "bg-voice: $out"
