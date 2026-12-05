@@ -683,6 +683,32 @@ int main() {
     dc::presence::start_background_gateway(
         presence_token, [] { return g_link.load(std::memory_order_relaxed) >= 0; });
 
+    // When the app closes, its gateway session (and the voice state attached
+    // to it) goes away. Go Live claims the channel on the daemon's own gateway,
+    // and Discord answers with a fresh voice endpoint and token; restart the
+    // voice engine on it so background audio survives the handover.
+    dc::presence::set_voice_rejoin([](const dc::presence::VoiceRejoin& change) {
+        voice::JoinInfo info;
+        {
+            std::lock_guard<std::mutex> hold(g_voice_mu);
+            g_voice_info.endpoint = change.endpoint;
+            g_voice_info.token = change.token;
+            g_voice_info.session_id = change.session_id;
+            g_voice_info.server_id = change.server_id;
+            g_voice_info.channel_id = change.channel_id;
+            g_voice_info.user_id = change.user_id;
+            g_voice_known = true;
+            info = g_voice_info;
+        }
+        dc::presence::set_stream_target(info.server_id, info.channel_id, info.session_id,
+                                        info.user_id);
+        const bool muted = voice::Engine::instance().status().muted;
+        voice::Engine::instance().start(info);
+        voice::Engine::instance().set_muted(muted);
+        log_line("voice rejoin endpoint=%s channel=%s", info.endpoint.c_str(),
+                 info.channel_id.c_str());
+    });
+
     // The Game Base card is opt-in: it patches the system shell, so the thread
     // stays idle until /data/ps5discord/gamebase.on exists. A one-time shell
     // restart happens only while the app and a call are both idle, and only
