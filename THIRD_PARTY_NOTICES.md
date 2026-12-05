@@ -74,6 +74,14 @@ signed-distance functions published by Inigo Quilez
 (https://iquilezles.org/articles/distfunctions2d/), which he releases under
 the MIT licence.
 
+## Rich Presence
+
+`src/dc/presence.cpp` adapts the active-game detector and the Discord Rich
+Presence payload from
+[ps5-discord-ng](https://github.com/geodox/ps5-discord-ng), Copyright (c)
+2026 geodox, MIT licence. It was rewritten in C++ for this client and adds a
+self-process filter so PSCord never reports itself.
+
 ## OpenGL runtime
 
 The PS5 build statically links the

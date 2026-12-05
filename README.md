@@ -20,6 +20,7 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 - **Messages drawn like the desktop client**: markdown, mentions, replies, reactions, embeds, GIFs, stickers, custom emoji, attachments and avatars.
 - **Write messages** with an on-screen keyboard (Square).
 - **Voice channels**: join a call, hear everyone and talk with a headset mic. Call screen with a tile per person and speaking and muted marks, R2 to mute, Triangle to leave. Discord's end-to-end encrypted (DAVE) calls are supported.
+- **Rich Presence**: while signed in, your Discord profile shows the PS5 game the console is running as "Playing on PlayStation 5", with an optional game icon. See [docs/PRESENCE.md](docs/PRESENCE.md).
 - **Sign in from your phone**: scan the QR code with the Discord mobile app. The token stays on the console.
 - **Built-in unblock**: works around DNS and SNI-based Discord blocking inside the app (split TLS handshake, unfiltered DNS). No proxy and no system changes on the console.
 - **Self-updating**: on launch it checks for a new version, verifies the download with SHA-256 and restarts into the new version.

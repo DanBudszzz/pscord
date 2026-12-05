@@ -20,6 +20,7 @@
 #include "dc/net/tls.hpp"
 #include "dc/net/websocket.hpp"
 #include "dc/markdown.hpp"
+#include "dc/presence.hpp"
 #include "i18n/i18n.hpp"
 #include "dc/web_page.hpp"
 #include "dc/util/base64.hpp"
@@ -1678,6 +1679,11 @@ void Client::run_gateway()
     int heartbeat_ms = 41250;
     auto next_beat = Clock::time_point::max();
     long long sequence = -1;
+    // Rich Presence follows the game the console runs beside PSCord. Detection
+    // is cheap and only a change (or a late icon) sends an OP 3 frame.
+    auto next_presence = Clock::now();
+    std::string presence_tid = "\x01";
+    std::int64_t presence_start = 0;
     for (;;)
     {
         process_commands();
@@ -1721,6 +1727,29 @@ void Client::run_gateway()
             ws.send_text("{\"op\":1,\"d\":" +
                          (sequence < 0 ? std::string("null") : std::to_string(sequence)) + "}");
             next_beat = Clock::now() + std::chrono::milliseconds(heartbeat_ms);
+        }
+        if (got_ready && Clock::now() >= next_presence)
+        {
+            presence::Game game;
+            presence::detect(&game);
+            const bool icon_ready = presence::take_icon_update();
+            if (game.title_id != presence_tid || icon_ready)
+            {
+                if (game.title_id != presence_tid)
+                {
+                    presence_tid = game.title_id;
+                    presence_start = presence::now_ms();
+                }
+                const std::string icon =
+                    game.valid() ? presence::icon_asset(game.title_id, token_) : std::string();
+                ws.send_text(presence::update_payload(game, presence_start, icon));
+                if (game.valid())
+                {
+                    std::printf("[presence] playing %s (%s)\n", game.name.c_str(),
+                                game.title_id.c_str());
+                }
+            }
+            next_presence = Clock::now() + std::chrono::seconds(5);
         }
         if (result == net::WebSocket::Result::closed)
         {
