@@ -25,11 +25,14 @@ gateway session and reports the game once the app is gone
 | Go Live signalling, capture, RTP/SRTP/DAVE | `src/dc/presence_gateway.cpp`, `src/stream/` | yes (daemon-owned) |
 | Game Base Go Live card (opt-in) | `src/gamebase/` | yes (daemon-owned) |
 | User-token handoff and storage | `AUTH` in `payload/bg-voice.cpp` | yes (token persisted for the daemon) |
+| Boot autostart through Payload Manager (opt-in) | `src/voice/autostart.cpp`, `tools/autostart.sh` | yes (starts without the app) |
 | Voice media (Opus, DAVE, mic, mix) | `src/voice/engine.cpp` | yes |
 | Channels, DMs, friends, the UI | `src/dc/client.cpp`, `src/concepts/` | **no** — dies with the app |
 
 The daemon starts at app launch (presence needs it before the first game) and
-opens audio only when a call starts.
+opens audio only when a call starts. With `/data/ps5discord/autostart.on` and a
+Payload Manager autoload entry, it also starts at boot without the app; see
+`docs/PRESENCE.md`.
 
 ## Milestone 2 — the session moves into the core
 
@@ -112,6 +115,7 @@ the core makes them durable, and Game Base is the last layer.
 | No host regressions | `make test-unit`, `make test-integration` |
 | RTP packetization and SRTP framing | host unit tests (`rtp_packetizer_test`, `srtp_frame_test`) |
 | Daemon starts and answers `PING`/`AUTH` | console only |
+| Daemon starts at boot through Payload Manager | console only, after `tools/autostart.sh enable` |
 | Presence appears on Discord while a game runs | console only, with a signed-in account |
 | Encoder capture and Go Live reach viewers | console only, with a signed-in account and a voice channel |
 | Game Base patch | console only, per firmware |

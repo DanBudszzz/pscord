@@ -33,6 +33,7 @@ flags=(-std=c++20 -O2 -Wall -Wextra -fexceptions -frtti
 
 sources=(
     "$root/payload/bg-voice.cpp"
+    "$root/src/voice/autostart.cpp"
     "$root/src/voice/engine.cpp"
     "$root/src/voice/mic.cpp"
     "$root/src/audio/mixer.cpp"

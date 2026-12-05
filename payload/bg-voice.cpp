@@ -17,6 +17,7 @@
 #include "gamebase/kmem_lock.h"
 #include "platform/ps5/audio_out.hpp"
 #include "stream/stream_session.hpp"
+#include "voice/autostart.hpp"
 
 #include <ps5/kernel.h>
 
@@ -50,6 +51,8 @@ int sceNetPoolCreate(const char* name, int size, int flags);
 }
 
 namespace {
+
+namespace autostart = voice::bg::autostart;
 
 constexpr int kPort = 9191;
 constexpr const char* kVersion = voice::bg::kVersion;
@@ -488,6 +491,33 @@ std::string handle(const std::string& line) {
             << " patches=" << status.patches << " restart=" << (status.restart_armed ? 1 : 0);
         return out.str();
     }
+    if (parts[0] == "AUTOSTART") {
+        const std::string sub = parts.size() > 1 ? parts[1] : "STATUS";
+        if (sub == "ON") {
+            FILE* file = std::fopen(autostart::kFlagPath, "w");
+            if (!file) {
+                return "ERR cannot write /data/ps5discord/autostart.on";
+            }
+            std::fputs("keep the daemon in pldmgr's autoload list\n", file);
+            std::fclose(file);
+            if (!autostart::sync()) {
+                return "ERR autostart sync failed (see log)";
+            }
+            log_line("autostart enabled");
+        } else if (sub == "OFF") {
+            if (!autostart::unregister()) {
+                return "ERR autostart unregister failed (see log)";
+            }
+            log_line("autostart disabled");
+        }
+        const auto status = autostart::status();
+        std::ostringstream out;
+        out << "OK enabled=" << (status.enabled ? 1 : 0) << " entry=" << (status.entry ? 1 : 0)
+            << " autoload=" << (status.autoload ? 1 : 0)
+            << " payload=" << (status.payload ? 1 : 0)
+            << " current=" << (status.current ? 1 : 0);
+        return out.str();
+    }
     if (parts[0] == "QUIT") {
         // Stop the capture and UDP socket before exiting; the stream closes
         // itself on Discord when the gateway session ends.
@@ -608,6 +638,9 @@ int main() {
     log_line("---");
     log_line("bg-voice %s pid=%d", kVersion, ::getpid());
     escalate();
+    // Opt-in boot autostart: keeps the pldmgr copy current and registered.
+    // Does nothing unless /data/ps5discord/autostart.on exists.
+    autostart::sync();
     // Old party pumps hold ptrace on PartyDaemon and make the next attach fail.
     kill_stragglers("party-audio");
     if (previous > 1 && previous != ::getpid()) {

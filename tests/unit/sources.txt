@@ -22,6 +22,7 @@ src/gamebase/hbc_patch.c
 src/demo/catalog.cpp
 src/stream/rtp_packetizer.cpp
 src/stream/srtp_frame.cpp
+src/voice/autostart.cpp
 src/gfx/draw_list.cpp
 src/gfx/font.cpp
 src/gfx/triangulate.cpp

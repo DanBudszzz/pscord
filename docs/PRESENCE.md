@@ -75,7 +75,71 @@ suspended when a game starts.
 Without elfldr (the payload loader), `bg-voice.elf` cannot start; presence
 then stays in the app exactly as before and stops when the app closes.
 
+## Starting at boot
+
+Boot autostart is opt-in and uses **Payload Manager** (`pldmgr`). pldmgr starts
+the payloads listed in `/data/pldmgr/autoload.txt` whenever it starts, and the
+console's autoloader starts pldmgr at boot. Only `bg-voice.elf` needs to be in
+that list: presence, Go Live signalling and the Game Base card all run inside
+it. The party pump still starts with a voice call, as before.
+
+Enable it from a PC (the tool needs the built daemon):
+
+```bash
+make app
+PS5_HOST=<console-ip> tools/autostart.sh enable
+```
+
+`enable` checks that `/data/pldmgr` exists, uploads `build/bg-voice.elf` to
+`/data/pldmgr/bg-voice.elf`, adds that absolute path to `autoload.txt`, sets
+`AUTOLOAD_ENABLED=1` in `pldmgr_config.txt`, and creates
+`/data/ps5discord/autostart.on`. It backs up both pldmgr files as
+`*.pscord.bak` before the first change and records the previous
+`AUTOLOAD_ENABLED` value in `/data/ps5discord/autostart.state`. `status` is
+read-only; `disable` removes the flag, entry and payload and restores the
+previous flag value.
+
+```bash
+PS5_HOST=<console-ip> tools/autostart.sh status
+PS5_HOST=<console-ip> tools/autostart.sh disable
+```
+
+pldmgr applies its list when it starts, so reboot the console or restart
+Payload Manager after `enable` or `disable`. Enabling pldmgr's autoload list
+also runs any other entries that were already in it, and its web UI shows the
+new entry like any other.
+
+The daemon keeps the registration current on its own. On every start while
+`/data/ps5discord/autostart.on` exists, it registers itself with pldmgr
+(`src/voice/autostart.cpp`): it copies the installed app payload
+(`/data/homebrew/PPSA99190/payload/bg-voice.elf`, then `/app0`, then the last
+copy in `/data/ps5discord`) over `/data/pldmgr/bg-voice.elf`, adds the
+autoload line if missing, and sets `AUTOLOAD_ENABLED=1`. This is idempotent and
+does nothing when the flag is absent. After installing an app update, run
+`tools/autostart.sh enable` once to replace the boot copy immediately;
+otherwise the first boot after the update refreshes it for the next boot.
+
+The same switch is on the daemon control socket (port 9191):
+
+```text
+AUTOSTART STATUS   # OK enabled=1 entry=1 autoload=1 payload=1 current=1
+AUTOSTART ON       # create the flag and register now
+AUTOSTART OFF      # remove the flag and unregister
+```
+
+Boot autostart is still presence-oriented: the daemon restores the token the
+app saved at `/data/ps5discord/presence-token.txt`, so PSCord must have been
+launched and signed in at least once. A payload launched at boot has no voice
+call and no Game Base context until the app joins one.
+
 Log lines:
+
+```text
+[autostart] copied /data/homebrew/PPSA99190/payload/bg-voice.elf to /data/pldmgr/bg-voice.elf
+[autostart] added /data/pldmgr/bg-voice.elf to autoload.txt
+[autostart] enabled AUTOLOAD_ENABLED
+[autostart] registered (no changes)
+```
 
 ```text
 # /data/ps5discord/bg-voice.log
