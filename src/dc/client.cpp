@@ -1382,6 +1382,7 @@ void Client::logout()
             reconnect_now_ = true;
             token_.clear();
             std::remove(session_file_.c_str());
+            voice::bg::set_presence_token({});
             if (gateway_)
             {
                 static_cast<net::WebSocket *>(gateway_)->close();
@@ -1444,6 +1445,9 @@ void Client::run()
         }
         if (token_.empty() && !read_text(session_file_, token_))
         {
+            // Signed out. The daemon may still hold the token of an earlier
+            // session, so clear it before the QR login can take minutes.
+            voice::bg::set_presence_token({});
             update(
                 [](Snapshot &s)
                 {
@@ -1634,6 +1638,9 @@ bool Client::login_with_qr()
 
 void Client::run_gateway()
 {
+    // The daemon reports the game once this process is gone; it needs the user
+    // token before the console closes us, and it may still be starting.
+    voice::bg::set_presence_token(token_);
     load_remembered_voice();
     update(
         [](Snapshot &s)
@@ -1684,6 +1691,7 @@ void Client::run_gateway()
     auto next_presence = Clock::now();
     std::string presence_tid = "\x01";
     std::int64_t presence_start = 0;
+    std::int64_t presence_sent = 0;
     for (;;)
     {
         process_commands();
@@ -1733,16 +1741,22 @@ void Client::run_gateway()
             presence::Game game;
             presence::detect(&game);
             const bool icon_ready = presence::take_icon_update();
-            if (game.title_id != presence_tid || icon_ready)
+            const std::int64_t stamp = presence::now_ms();
+            const bool changed = game.title_id != presence_tid;
+            // Re-send periodically: another gateway session (the background
+            // daemon after a restart) can clear the activity without telling
+            // this one, and a stale presence would then never come back.
+            if (changed || icon_ready || stamp - presence_sent >= 30000)
             {
-                if (game.title_id != presence_tid)
+                if (changed)
                 {
                     presence_tid = game.title_id;
-                    presence_start = presence::now_ms();
+                    presence_start = stamp;
                 }
                 const std::string icon =
                     game.valid() ? presence::icon_asset(game.title_id, token_) : std::string();
                 ws.send_text(presence::update_payload(game, presence_start, icon));
+                presence_sent = stamp;
                 if (game.valid())
                 {
                     std::printf("[presence] playing %s (%s)\n", game.name.c_str(),
@@ -1773,6 +1787,7 @@ void Client::run_gateway()
             {
                 token_.clear();
                 std::remove(session_file_.c_str());
+                voice::bg::set_presence_token({});
             }
             update(
                 [&](Snapshot &s)
@@ -1823,6 +1838,7 @@ void Client::run_gateway()
         {
             token_.clear();
             std::remove(session_file_.c_str());
+            voice::bg::set_presence_token({});
             update(
                 [](Snapshot &s)
                 {

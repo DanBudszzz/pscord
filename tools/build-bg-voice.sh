@@ -40,14 +40,22 @@ sources=(
     "$root/src/dc/net/http.cpp"
     "$root/src/dc/net/tls.cpp"
     "$root/src/dc/net/websocket.cpp"
+    "$root/src/dc/presence.cpp"
+    "$root/src/dc/presence_gateway.cpp"
     "$root/src/dc/util/base64.cpp"
     "$root/src/i18n/i18n.cpp"
+    "$root/src/third_party/yyjson/yyjson.c"
 )
 
 objects=()
 for source in "${sources[@]}"; do
     object="$build/$(basename "$source").o"
-    "$cxx" "${flags[@]}" -c "$source" -o "$object"
+    if [[ $source == *.c ]]; then
+        # Vendored C (yyjson) is compiled as published.
+        "$cc" -std=c11 -O2 -w -I"$root/src" -c "$source" -o "$object"
+    else
+        "$cxx" "${flags[@]}" -c "$source" -o "$object"
+    fi
     objects+=("$object")
 done
 

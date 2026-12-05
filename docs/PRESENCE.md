@@ -29,18 +29,62 @@ buffer, the same firmware-independent approach as ps5-discord-ng.
 
 ## What it can and cannot show
 
-- PSCord has to be running and connected: the activity is sent over its
-  Discord gateway session.
-- When the console suspends PSCord (for example while a game is in the
-  foreground), the gateway connection stops with it, so the activity stops
-  updating. If a game process is still alive beside PSCord (a game parked in
-  the PS5 switcher), it is reported normally.
-- A title whose `param.json` is not readable in the app sandbox is shown by
-  its title ID rather than its name.
+- While PSCord is open, the app reports the game over its own gateway session.
+  When the console closes PSCord to start a game, the daemon notices at once
+  (the socket drops) and reports; if PSCord is instead suspended, it takes over
+  after thirty seconds without a heartbeat. The activity survives the game
+  launch either way.
+- The play timer starts when the daemon first sees the game, not at the
+  moment the game was launched, so a session that starts with the game already
+  running shows a timer from the takeover.
+- The daemon has to hold the user token. It gets it when the app connects,
+  so PSCord must be launched (and finish signing in) at least once after this
+  version is installed.
+- A title whose `param.json` is not readable is shown by its title ID rather
+  than its name.
 - Presence is always on while signed in; there is no in-app switch yet.
 
-This is the same limitation as Discord's own client: presence follows the
-connection, not the console's power state.
+This is the same limitation as Discord's own client: presence follows a
+gateway connection, not the console's power state.
+
+## In the background
+
+PSCord is a game (`applicationCategoryType: 0`), so the console closes it when
+another title starts, and the app's gateway connection ends with it. To keep
+presence alive, the app now starts `payload/bg-voice.elf` at launch, not only
+when a voice call begins. The daemon is a privileged payload and is not
+suspended when a game starts.
+
+- The app hands the user token over the control socket (`AUTH <token>`), and
+  clears it on logout. The app's sandbox has no `/data`, so the daemon keeps
+  the token at `/data/ps5discord/presence-token.txt` (mode 0600) for its own
+  restarts.
+- The app keeps a heartbeat link to the daemon while it runs.
+  `src/dc/presence_gateway.cpp` reports only while that link is down — PSCord
+  closed for a game, or suspended — so the app and the daemon never race each
+  other for the activity.
+- It re-detects every five seconds, sends on a title change and refreshes
+  every twenty seconds. The refresh repairs an activity another session may
+  have cleared.
+- The daemon opens its audio ports only when a call starts, so starting it for
+  presence does not take the BGM port away from the home screen.
+
+Without elfldr (the payload loader), `bg-voice.elf` cannot start; presence
+then stays in the app exactly as before and stops when the app closes.
+
+Log lines:
+
+```text
+# /data/ps5discord/bg-voice.log
+app link attached
+app link lost
+[presence] gateway ready
+[presence] background playing Astro's Playroom (PPSA01325)
+[presence] background cleared
+
+# /data/ps5discord/app.log
+[HUI] background daemon up (background daemon started)
+```
 
 ## Game icons
 

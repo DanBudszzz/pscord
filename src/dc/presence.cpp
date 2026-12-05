@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "dc/net/http.hpp"
@@ -304,6 +305,46 @@ std::string app_title_id(pid_t pid)
     return {};
 }
 
+// Walks KERN_PROC_PROC once and gives each application process to visit.
+// visit(pid, title) returns true to stop the scan.
+template <typename Visit> bool scan_titles(Visit visit)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0 || size == 0)
+    {
+        return false;
+    }
+    std::vector<std::uint8_t> buf(size);
+    if (sysctl(mib, 4, buf.data(), &size, nullptr, 0) < 0)
+    {
+        return false;
+    }
+
+    size_t off = 0;
+    while (off + 80 <= size)
+    {
+        std::int32_t struct_size = 0;
+        std::int32_t pid = 0;
+        std::memcpy(&struct_size, buf.data() + off, 4);
+        std::memcpy(&pid, buf.data() + off + 72, 4); // KP_PID_OFF
+        if (struct_size <= 0 || off + static_cast<size_t>(struct_size) > size)
+        {
+            break;
+        }
+        if (pid > 1)
+        {
+            const std::string tid = app_title_id(static_cast<pid_t>(pid));
+            if (!tid.empty() && visit(static_cast<pid_t>(pid), tid))
+            {
+                return true;
+            }
+        }
+        off += static_cast<size_t>(struct_size);
+    }
+    return false;
+}
+
 std::string normalize_icon_base()
 {
     std::string base = kIconBase;
@@ -381,44 +422,25 @@ bool detect(Game *game)
     const pid_t self = getpid();
     const std::string own_tid = app_title_id(self);
 
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
-    size_t size = 0;
-    if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0 || size == 0)
-    {
-        return false;
-    }
-    std::vector<std::uint8_t> buf(size);
-    if (sysctl(mib, 4, buf.data(), &size, nullptr, 0) < 0)
-    {
-        return false;
-    }
-
-    size_t off = 0;
-    while (off + 80 <= size)
-    {
-        std::int32_t struct_size = 0;
-        std::int32_t pid = 0;
-        std::memcpy(&struct_size, buf.data() + off, 4);
-        std::memcpy(&pid, buf.data() + off + 72, 4); // KP_PID_OFF
-        if (struct_size <= 0 || off + static_cast<size_t>(struct_size) > size)
+    Game found;
+    const bool hit = scan_titles(
+        [&](pid_t pid, const std::string &tid)
         {
-            break;
-        }
-        if (pid > 1 && pid != self)
-        {
-            const std::string tid = app_title_id(static_cast<pid_t>(pid));
-            if (!tid.empty() && tid != own_tid)
+            if (pid == self || tid == own_tid || tid == kAppTitleId)
             {
-                char name[128] = {0};
-                lookup_game_name(tid, name, sizeof(name));
-                game->title_id = tid;
-                game->name = name;
-                return true;
+                return false;
             }
-        }
-        off += static_cast<size_t>(struct_size);
+            char name[128] = {0};
+            lookup_game_name(tid, name, sizeof(name));
+            found.title_id = tid;
+            found.name = name;
+            return true;
+        });
+    if (hit)
+    {
+        *game = std::move(found);
     }
-    return false;
+    return hit;
 }
 
 std::string icon_asset(const std::string &title_id, const std::string &user_token)

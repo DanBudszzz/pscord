@@ -17,6 +17,20 @@ bool available();
 // Send the ELF to elfldr if needed, wait until PING works. *status is human text.
 bool ensure_running(const std::string &elf_path, std::string *status);
 
+// Start the same daemon for presence only. The party pump is left alone: it
+// ptrace-attaches PartyDaemon, and nothing here is going to play call audio.
+bool ensure_daemon(const std::string &elf_path, std::string *status);
+
+// Hand the signed-in user token to the daemon, which uses it to report the
+// running game while PSCord itself is closed. Empty clears it. Retries in the
+// background until the daemon answers, so it works before elfldr is ready.
+void set_presence_token(const std::string &token);
+
+// Keep a heartbeat link to the daemon while the app runs. The daemon reports
+// the game only when this link is down, which covers both the console closing
+// PSCord for a game and suspending it in the background.
+void start_presence_link();
+
 // Launch party-audio-pump.elf so home-menu / in-game audio reaches the TV.
 void ensure_party_pump(const std::string &elf_path);
 

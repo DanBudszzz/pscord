@@ -26,6 +26,11 @@ struct Game
     }
 };
 
+// PSCord's own title. Inside the app getpid() already identifies it, but a
+// payload has no title of its own, so it also skips this ID explicitly. Keep
+// in sync with sce_sys/param.json.
+inline constexpr const char *kAppTitleId = "PPSA99190";
+
 // Fills game with the title running next to PSCord and returns true; returns
 // false on the home screen. PSCord's own process is never reported.
 bool detect(Game *game);

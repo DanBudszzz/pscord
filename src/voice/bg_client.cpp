@@ -279,13 +279,23 @@ void ensure_party_pump(const std::string &elf_path)
     std::printf("[voice] party pump: %s\n", error.c_str());
 }
 
-bool ensure_running(const std::string &elf_path, std::string *status)
+namespace
 {
+
+bool start_daemon(const std::string &elf_path, std::string *status, bool with_pump)
+{
+    const auto ready = [with_pump](std::string *text)
+    {
+        *text = with_pump ? "background voice started" : "background daemon started";
+        if (with_pump)
+        {
+            watch();
+            ensure_party_pump(kPumpElfAppPath);
+        }
+    };
     if (available())
     {
-        *status = "background voice already running";
-        watch();
-        ensure_party_pump(kPumpElfAppPath);
+        ready(status);
         return true;
     }
     std::string error;
@@ -300,14 +310,127 @@ bool ensure_running(const std::string &elf_path, std::string *status)
         ::usleep(100 * 1000);
         if (available())
         {
-            *status = "background voice started";
-            watch();
-            ensure_party_pump(kPumpElfAppPath);
+            ready(status);
             return true;
         }
     }
     *status = "background voice was sent to elfldr but never answered";
     return false;
+}
+
+} // namespace
+
+bool ensure_running(const std::string &elf_path, std::string *status)
+{
+    return start_daemon(elf_path, status, true);
+}
+
+bool ensure_daemon(const std::string &elf_path, std::string *status)
+{
+    return start_daemon(elf_path, status, false);
+}
+
+void set_presence_token(const std::string &token)
+{
+    static std::mutex mu;
+    // A sentinel, not empty: the first call must reach the daemon even when it
+    // is a logout, because the daemon may still hold a token it saved earlier.
+    static std::string pushed = "\x01";
+    static std::string inflight = "\x01";
+    static unsigned generation = 0;
+    unsigned mine = 0;
+    {
+        std::lock_guard<std::mutex> hold(mu);
+        if (token == pushed || token == inflight)
+        {
+            return;
+        }
+        inflight = token;
+        mine = ++generation;
+    }
+    std::thread(
+        [token, mine]
+        {
+            const std::string command = token.empty() ? "AUTH -" : "AUTH " + token;
+            for (int attempt = 0; attempt < 15; ++attempt)
+            {
+                {
+                    std::lock_guard<std::mutex> hold(mu);
+                    if (mine != generation)
+                    {
+                        return; // a later login or logout superseded this one
+                    }
+                }
+                std::string reply;
+                if (exchange(command, &reply, 500) && reply.rfind("OK", 0) == 0)
+                {
+                    std::lock_guard<std::mutex> hold(mu);
+                    if (mine == generation)
+                    {
+                        inflight.clear();
+                        pushed = token;
+                    }
+                    return;
+                }
+                ::usleep(800 * 1000);
+            }
+            // The daemon was not up yet. Leave it unsent so the next attempt,
+            // such as the next gateway reconnect, tries again.
+            std::lock_guard<std::mutex> hold(mu);
+            if (mine == generation)
+            {
+                inflight.clear();
+            }
+        })
+        .detach();
+}
+
+void start_presence_link()
+{
+    static std::atomic<bool> started{false};
+    if (started.exchange(true))
+    {
+        return;
+    }
+    std::thread(
+        []
+        {
+            for (;;)
+            {
+                const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0)
+                {
+                    ::sleep(1);
+                    continue;
+                }
+                timeval tv{};
+                tv.tv_sec = 5;
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(kPort);
+                addr.sin_addr.s_addr = inet_addr(kHost);
+                if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+                    !send_all(fd, "LINK\n"))
+                {
+                    ::close(fd);
+                    ::sleep(1);
+                    continue;
+                }
+                char reply[16] = {};
+                ::recv(fd, reply, sizeof(reply), 0);
+                // A line every ten seconds. The daemon gives up after thirty
+                // without one, which is how a suspended app hands presence
+                // over to the daemon.
+                while (send_all(fd, "\n"))
+                {
+                    ::sleep(10);
+                }
+                ::close(fd);
+                ::sleep(1);
+            }
+        })
+        .detach();
 }
 
 bool join(const JoinInfo &info, bool muted, std::string *error)

@@ -5,11 +5,13 @@
 // Copyright (C) 2026 Desstann
 // SPDX-License-Identifier: MIT
 
+#include "voice/bg_protocol.hpp"
 #include "voice/engine.hpp"
 
 #include "audio/mixer.hpp"
 #include "audio/stream_ring.hpp"
 #include "dc/net/tls.hpp"
+#include "dc/presence_gateway.hpp"
 #include "platform/ps5/audio_out.hpp"
 
 #include <ps5/kernel.h>
@@ -32,8 +34,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -44,7 +48,7 @@ int sceNetPoolCreate(const char* name, int size, int flags);
 namespace {
 
 constexpr int kPort = 9191;
-constexpr const char* kVersion = "4";
+constexpr const char* kVersion = voice::bg::kVersion;
 constexpr const char* kLogPath = "/data/ps5discord/bg-voice.log";
 
 FILE* g_log = nullptr;
@@ -55,11 +59,112 @@ std::atomic<int> g_relay{-1};
 std::atomic<int> g_pump{-1}; // PartyDaemon MAIN pump — audible on the home menu / over games
 std::atomic<bool> g_quit{false};
 hui::ps5::AudioOut* g_audio_dev = nullptr;
+hui::ps5::AudioOut* g_audio_owner = nullptr;
 bool g_fallback_logged = false;
 // Keep feeding the pump ~300 ms after speech so MAIN is not open/close per syllable.
 int g_pump_hangover = 0;
 
 void log_line(const char* fmt, ...);
+
+// Background presence. The app hands its user token over AUTH so this process
+// can report the running game after the console has closed the app; the copy
+// on disk lets a restarted daemon pick it up again without the app.
+std::mutex g_token_mu;
+std::string g_token;
+hui::audio::Mixer* g_mixer = nullptr;
+std::atomic<bool> g_audio_started{false};
+// The app holds this socket open and writes a byte every ten seconds. When it
+// goes away (closed for a game, or suspended) the daemon owns presence.
+std::atomic<int> g_link{-1};
+
+void link_reader(int fd) {
+    // No heartbeat for 30 s means the app is gone (closed for a game) or
+    // suspended. Either way it can no longer send presence, so the daemon may.
+    timeval tv{};
+    tv.tv_sec = 30;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[64];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    int expected = fd;
+    if (g_link.compare_exchange_strong(expected, -1)) {
+        log_line("app link lost");
+    }
+    ::close(fd);
+}
+
+std::string presence_token() {
+    std::lock_guard<std::mutex> hold(g_token_mu);
+    return g_token;
+}
+
+void save_presence_token(const std::string& token) {
+    if (token.empty()) {
+        ::unlink(voice::bg::kPresenceTokenPath);
+        return;
+    }
+    FILE* file = std::fopen(voice::bg::kPresenceTokenPath, "wb");
+    if (!file) {
+        log_line("presence token: cannot write %s", voice::bg::kPresenceTokenPath);
+        return;
+    }
+    std::fwrite(token.data(), 1, token.size(), file);
+    std::fclose(file);
+    ::chmod(voice::bg::kPresenceTokenPath, 0600);
+}
+
+std::string load_presence_token() {
+    FILE* file = std::fopen(voice::bg::kPresenceTokenPath, "rb");
+    if (!file) {
+        return {};
+    }
+    char buf[512] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, file);
+    std::fclose(file);
+    std::string out(buf, n);
+    while (!out.empty() &&
+           (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+void set_presence_token(const std::string& token) {
+    {
+        std::lock_guard<std::mutex> hold(g_token_mu);
+        g_token = token;
+    }
+    save_presence_token(token);
+    log_line("presence token %s", token.empty() ? "cleared" : "received");
+}
+
+// The audio ports are opened on the first call, not at payload start: presence
+// works without them, and holding the BGM port on the home screen is not free.
+void relay_grain(const int16_t* grain, int frames, void*);
+
+void ensure_audio() {
+    if (g_audio_started.exchange(true) || !g_mixer) {
+        return;
+    }
+    static hui::ps5::AudioOut audio;
+    g_audio_dev = &audio;
+    g_audio_owner = &audio;
+    audio.set_tap(relay_grain, nullptr);
+    // BGM (1) then voice (2). The voice port is the party-chat bus and is often
+    // busy or silent. Never the main port: the foreground game owns that.
+    g_audio = audio.start(*g_mixer, 1, true) || audio.start(*g_mixer, 2, true);
+    log_line("sceAudioOut %s", g_audio ? "ok (voice/bgm port)" : "FAILED (no side port)");
+    // Background playback goes through party-audio-pump.elf (PartyDaemon MAIN),
+    // which is the only path confirmed audible on the home menu.
+}
 
 static void set_pump_mode(bool on) {
     if (g_audio_dev) {
@@ -307,11 +412,23 @@ std::string handle(const std::string& line) {
     if (parts[0] == "PING") {
         return std::string("PONG ") + kVersion;
     }
+    if (parts[0] == "AUTH") {
+        std::string token = line.size() > 4 ? line.substr(4) : std::string();
+        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
+            token.erase(token.begin());
+        }
+        if (token == "-") {
+            token.clear();
+        }
+        set_presence_token(token);
+        return "OK";
+    }
     if (parts[0] == "STATUS") {
         const auto st = voice::Engine::instance().status();
         std::ostringstream out;
         out << "OK phase=" << int(st.phase) << " audio=" << (g_audio ? 1 : 0)
-            << " mic=" << (st.mic ? 1 : 0) << " pump=" << (g_pump.load() >= 0 ? 1 : 0);
+            << " mic=" << (st.mic ? 1 : 0) << " pump=" << (g_pump.load() >= 0 ? 1 : 0)
+            << " presence=" << (presence_token().empty() ? 0 : 1);
         if (!st.mic_error.empty()) {
             out << " mic_error=" << st.mic_error;
         }
@@ -341,6 +458,7 @@ std::string handle(const std::string& line) {
         info.server_id = parts[4];
         info.channel_id = parts[5];
         info.user_id = parts[6];
+        ensure_audio();
         voice::Engine::instance().start(info);
         voice::Engine::instance().set_muted(parts[7] == "1");
         log_line("join endpoint=%s channel=%s", info.endpoint.c_str(), info.channel_id.c_str());
@@ -416,15 +534,20 @@ int main() {
     mixer.attach_stream(0, &ring);
     mixer.prime_stream(0, 1.0f);
     voice::Engine::instance().set_output(&ring);
-    static hui::ps5::AudioOut audio;
-    g_audio_dev = &audio;
-    audio.set_tap(relay_grain, nullptr);
-    // BGM (1) then voice (2). The voice port is the party-chat bus and is often
-    // busy or silent. Never the main port: the foreground game owns that.
-    g_audio = audio.start(mixer, 1, true) || audio.start(mixer, 2, true);
-    log_line("sceAudioOut %s", g_audio ? "ok (voice/bgm port)" : "FAILED (no side port)");
-    // Background playback goes through party-audio-pump.elf (PartyDaemon MAIN),
-    // which is the only path confirmed audible on the home menu.
+    g_mixer = &mixer;
+
+    // Presence is the one daemon job that runs without a call: restore the
+    // token the app handed over last time and keep the session ready.
+    {
+        const std::string saved = load_presence_token();
+        if (!saved.empty()) {
+            std::lock_guard<std::mutex> hold(g_token_mu);
+            g_token = saved;
+            log_line("presence token restored");
+        }
+    }
+    dc::presence::start_background_gateway(
+        presence_token, [] { return g_link.load(std::memory_order_relaxed) >= 0; });
 
     const int server = ::socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
@@ -465,6 +588,11 @@ int main() {
         }
         std::string line;
         char buf[2048];
+        // A client that connects and then says nothing must not stall the
+        // daemon: LINK and RELAY replace this with their own timeouts.
+        timeval rcv_timeout{};
+        rcv_timeout.tv_sec = 5;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
         while (line.find('\n') == std::string::npos && line.size() < 8000) {
             const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) {
@@ -478,6 +606,20 @@ int main() {
         }
         while (!line.empty() && line.back() == '\r') {
             line.pop_back();
+        }
+        if (line == "LINK") {
+            // Presence ownership. The socket stays open; link_reader watches
+            // the app's heartbeat and clears g_link when it stops.
+            const int snd = 4096;
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);
+            ::send(fd, "OK\n", 3, 0);
+            const int old = g_link.exchange(fd);
+            if (old >= 0) {
+                ::shutdown(old, SHUT_RDWR); // the old reader closes it
+            }
+            log_line("app link attached");
+            std::thread(link_reader, fd).detach();
+            continue;
         }
         if (line == "RELAY") {
             // This socket stays open: every grain the daemon plays is copied
@@ -548,6 +690,8 @@ int main() {
         }
     }
     voice::Engine::instance().stop();
-    audio.stop();
+    if (g_audio_owner) {
+        g_audio_owner->stop();
+    }
     log_line("ports closed");
 }

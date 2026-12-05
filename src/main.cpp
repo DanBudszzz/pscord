@@ -39,6 +39,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" void hui_heap_stats(std::size_t *live_bytes, std::size_t *peak_bytes,
@@ -217,6 +218,18 @@ int main()
     mixer.set_stream_follows_music(0, false);
     voice::Engine::instance().set_output(&call_audio);
     voice::bg::start_relay(&call_audio);
+    // Start the daemon now, not only when a call begins: it is also what
+    // reports the running game once the console closes PSCord to start a
+    // game. Without elfldr this fails harmlessly and presence stays in-app.
+    voice::bg::start_presence_link();
+    std::thread(
+        []
+        {
+            std::string status;
+            const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
+            sys::log("[HUI] background daemon %s (%s)", up ? "up" : "unavailable", status.c_str());
+        })
+        .detach();
     ps5::AudioOut audio_out;
     audio_out.start(mixer);
     audio::SoundBank sounds;
