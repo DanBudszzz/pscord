@@ -23,11 +23,11 @@ typedef struct stream_avcap_cfg
 #define STREAM_AVCAP_SOURCE_GAME 0u
 #define STREAM_AVCAP_SOURCE_SCREEN 1u
 
-/* Scan-in tap selector for the field at block offset 0x2a4. 1 is the title's
- * own surface (capture ends when it loses focus); 2 is the composited screen
- * that still shows the Home menu. The composited value comes from ps5-mcp's
- * firmware 13.00 finding (2 = composited, 3 = app surface) and is only tested
- * with SDR output there, so keep the proven selector for every other mode. */
+/* Scan-in tap selector for the field at block offset 0x2a4. 1 is the value the
+ * game stream has always used here; 2 is the composited screen that still
+ * shows the Home menu. The composited value comes from ps5-mcp's firmware
+ * 13.00 finding (2 = composited, 3 = app surface) and is only tested with SDR
+ * output there, so keep the proven selector for every other mode. */
 static inline uint32_t stream_avcap_tap_selector(uint32_t vout_mode, uint32_t source)
 {
     const uint32_t game = (vout_mode & 1u) ? 5u : ((vout_mode & 2u) ? 7u : 1u);
