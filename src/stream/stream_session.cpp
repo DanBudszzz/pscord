@@ -143,6 +143,24 @@ struct Media
     }
 };
 
+const char *phase_name(Phase p)
+{
+    switch (p)
+    {
+    case Phase::idle:
+        return "idle";
+    case Phase::connecting:
+        return "connecting";
+    case Phase::live:
+        return "live";
+    case Phase::paused:
+        return "paused";
+    case Phase::failed:
+        return "failed";
+    }
+    return "unknown";
+}
+
 bool poll_rtcp(int fd)
 {
     bool keyframe = false;
@@ -438,6 +456,7 @@ void Session::Impl::run()
     std::uint64_t retry_ms = kRetryCaptureMs;
     std::uint64_t heartbeat_ms = kHeartsMs;
     std::uint64_t last_beat = steady_ms();
+    std::uint64_t next_video_stats = steady_ms() + 1000;
     std::int64_t seq_ack = -1;
 
     auto stop_pumps = [&]
@@ -486,6 +505,28 @@ void Session::Impl::run()
                      {"d", {{"t", std::uint64_t(std::time(nullptr)) * 1000}, {"seq_ack", seq_ack}}}}
                     .dump());
             last_beat = now;
+        }
+
+        if (now >= next_video_stats)
+        {
+            next_video_stats = now + 1000;
+            // "live" only says OpenVideo and Start returned. Without a frame
+            // count a frozen tap, a Home-menu tap that never delivers and a
+            // healthy stream all read the same in the log, so every second
+            // says how many frames actually left the encoder.
+            std::uint32_t frames = 0;
+            std::uint32_t fps = 0;
+            std::uint32_t kbps = 0;
+            Phase phase_now = Phase::idle;
+            {
+                std::lock_guard<std::mutex> hold(mu);
+                frames = status.frames;
+                fps = status.fps;
+                kbps = status.kbps;
+                phase_now = status.phase;
+            }
+            slog("[stream] video frames=%u fps=%u kbps=%u phase=%s\n", frames, fps, kbps,
+                 phase_name(phase_now));
         }
 
         if (pumps && video_dead.load())

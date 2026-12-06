@@ -6,6 +6,7 @@
 
 #include "dc/net/websocket.hpp"
 #include "dc/presence.hpp"
+#include "dc/stream_policy.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -131,6 +132,16 @@ struct StreamState
 StreamState g_stream;
 std::mutex g_rejoin_mu;
 std::function<void(const VoiceRejoin &)> g_rejoin;
+
+// Whether a gateway session is worth holding for this console state. With a
+// title it is (presence is the point); without one it is only worth it when
+// Go Live is armed for whole-screen capture.
+bool stream_run_wanted(bool game_valid)
+{
+    std::lock_guard<std::mutex> hold(g_stream.mu);
+    return stream_should_run(g_stream.auto_start, g_stream.want_start, game_valid,
+                             g_stream.options.source == dc::stream::Source::screen);
+}
 
 // The card's four choices. Index 0 is the default the daemon already used.
 const dc::stream::Options kPresets[] = {
@@ -503,10 +514,10 @@ bool run_session(const std::function<std::string()> &token_fn,
             }
             const bool running = dc::stream::Session::instance().running();
             // Whole-screen mode keeps a running stream alive after the game
-            // closes, so the call keeps seeing the console instead of ending.
-            want = requested ||
-                   (armed &&
-                    (game_valid || (options.source == dc::stream::Source::screen && running)));
+            // closes, and can start with no title at all: the Home menu is the
+            // point of the mode, not an edge case.
+            want = stream_should_run(armed, requested, game_valid,
+                                     options.source == dc::stream::Source::screen);
             if (!armed && !requested)
             {
                 // The user disarmed (or was disarmed after a rejection): the
@@ -642,6 +653,15 @@ bool run_session(const std::function<std::string()> &token_fn,
                 }
             }
             next_poll = Clock::now() + std::chrono::milliseconds(kPollMs);
+            // Nothing left to publish: no title, and nobody asked for Go Live.
+            // Return so run() idles instead of holding a session that exists
+            // only because whole-screen mode was armed for an empty console.
+            if (!game_valid && !stream_run_wanted(false))
+            {
+                std::printf("[presence] background idle, nothing to publish\n");
+                leave();
+                return true;
+            }
         }
     }
 }
@@ -651,6 +671,8 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
     std::string active_tid;
     std::int64_t started_ms = 0;
     int backoff = 5;
+    // One line per arming, not one per idle tick.
+    bool waiting_said = false;
 
     for (;;)
     {
@@ -659,9 +681,18 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
         if (app_running())
         {
             active_tid.clear();
+            if (!waiting_said && stream_wanted())
+            {
+                // Go Live was pressed but the app still holds the connection.
+                // The stream starts once the player leaves the app; say so in
+                // the log instead of looking like a button that does nothing.
+                std::printf("[presence] Go Live armed; the app still owns presence\n");
+                waiting_said = true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
             continue;
         }
+        waiting_said = false;
 
         const std::string token = token_fn();
         if (token.empty())
@@ -673,7 +704,10 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
 
         Game game;
         detect(&game);
-        if (!game.valid())
+        // A title is what presence reports, not what Go Live needs: whole-screen
+        // mode streams the Home menu or an empty console. Without either there
+        // is nothing to publish, so stay idle and keep polling.
+        if (!game.valid() && !stream_run_wanted(false))
         {
             active_tid.clear();
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
@@ -769,6 +803,12 @@ bool stream_auto()
 {
     std::lock_guard<std::mutex> hold(g_stream.mu);
     return g_stream.auto_start;
+}
+
+bool stream_wanted()
+{
+    std::lock_guard<std::mutex> hold(g_stream.mu);
+    return g_stream.auto_start || g_stream.want_start;
 }
 
 StreamSummary stream_summary()

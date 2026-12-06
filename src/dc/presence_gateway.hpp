@@ -65,9 +65,13 @@ void set_stream_source(bool whole_screen);
 // gateway has both STREAM_CREATE and STREAM_SERVER_UPDATE.
 void request_stream(bool start);
 
-// Arms Go Live so it starts by itself as soon as the daemon reports a game.
+// Arms Go Live so it starts by itself as soon as the daemon reports a game,
+// or at once in whole-screen mode, which does not need one.
 void set_stream_auto(bool on);
 bool stream_auto();
+// True while Go Live is armed or has a one-shot start pending. The background
+// session needs a connection for that even when no title is running.
+bool stream_wanted();
 
 struct StreamSummary
 {
