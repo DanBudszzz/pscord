@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +47,10 @@ namespace
 constexpr int kHeartsMs = 15000;
 constexpr std::size_t kRawFrameCap = 0x180000;
 constexpr int kRetryCaptureMs = 1500;
+// Reopening the encoder is not free: while the Home menu has focus the title
+// tap refuses every time, and a 1.5 s loop would hammer the encoder and the
+// Resource Arbitrator next to frame generation. Back off, then reset on success.
+constexpr int kRetryCaptureMaxMs = 8000;
 constexpr int kPauseAfterMs = 500;
 
 std::uint64_t steady_ms()
@@ -430,6 +435,7 @@ void Session::Impl::run()
     bool pumps = false;
     std::uint64_t start_ms = steady_ms();
     std::uint64_t next_capture_ms = 0;
+    std::uint64_t retry_ms = kRetryCaptureMs;
     std::uint64_t heartbeat_ms = kHeartsMs;
     std::uint64_t last_beat = steady_ms();
     std::int64_t seq_ack = -1;
@@ -453,7 +459,8 @@ void Session::Impl::run()
         if (cap == nullptr)
         {
             set_phase(Phase::paused, "waiting for a game");
-            next_capture_ms = steady_ms() + kRetryCaptureMs;
+            next_capture_ms = steady_ms() + retry_ms;
+            retry_ms = std::min<std::uint64_t>(retry_ms * 2, kRetryCaptureMaxMs);
             return;
         }
         video_dead.store(false);
@@ -463,6 +470,7 @@ void Session::Impl::run()
         audio = std::thread([this, &media, cap] { audio_pump(media, cap); });
         pumps = true;
         next_capture_ms = 0;
+        retry_ms = kRetryCaptureMs;
         set_live();
         slog("[stream] live at %ux%u@%u, %u bps (%s)\n", o.width, o.height, o.fps, o.bitrate,
              o.source == Source::screen ? "whole screen" : "game");
@@ -489,8 +497,10 @@ void Session::Impl::run()
                 cap = nullptr;
             }
             set_phase(Phase::paused);
-            next_capture_ms = now + kRetryCaptureMs;
-            slog("[stream] game closed, waiting for the next one\n");
+            next_capture_ms = now + retry_ms;
+            retry_ms = std::min<std::uint64_t>(retry_ms * 2, kRetryCaptureMaxMs);
+            slog("[stream] game closed, waiting for the next one (next try in %llu ms)\n",
+                 (unsigned long long)(next_capture_ms - now));
         }
         else if (!pumps && next_capture_ms != 0 && now >= next_capture_ms)
         {
