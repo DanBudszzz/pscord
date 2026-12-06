@@ -72,10 +72,18 @@ payload kernel APIs, so `tools/build.sh` leaves them out of the title and
 `tools/build-bg-voice.sh` links them.
 
 The stream identifies with the **call's** voice session id, which the daemon
-keeps from `JOIN`. The Home screen produces black frames, so the daemon feeds
-its game detection into the session; frames are dropped and the stream is
-paused (`OP 22`) whenever no game is running, and a keyframe is requested when
-video resumes or a viewer asks for one (`RTCP PLI`).
+keeps from `JOIN`. In **Game only** the Home screen produces black frames, so
+the daemon feeds its game detection into the session; frames are dropped and
+the stream is paused (`OP 22`) whenever no game is running, and a keyframe is
+requested when video resumes or a viewer asks for one (`RTCP PLI`). **Whole
+screen** does not need a title: it keeps running on the Home menu and on an
+empty console, which is the point of the mode.
+
+The app hands the call over when the player presses Go Live: it sends
+`PRESENCE YIELD 1` on the control link and ignores its own voice updates, so
+the daemon can create the stream on its own gateway and take the voice state
+without the player closing PSCord. `PRESENCE YIELD 0` gives the channel back
+when the stream stops. The app keeps relaying the daemon's call audio.
 
 The capture source is selectable. **Game only** (the default) opens Avcap2's
 title surface; it ends with `0x81950009` when the Home menu takes focus, which
@@ -133,15 +141,18 @@ the core makes them durable, and Game Base is the last layer.
 On the call screen:
 
 - **R2** mutes the microphone.
-- **L2** arms Go Live ("Yayınla"), or disarms it ("Yayını Kapat"). The button
+- **L2** arms Go Live ("Go Live"), or disarms it ("Stop Stream"). The button
   turns green when armed and red while publishing. The daemon starts
-  publishing once a game is running; leaving the call stops it and clears the
-  arm.
+  publishing once a game is running, or at once in whole-screen mode; leaving
+  the call stops it and clears the arm.
 - **Triangle** leaves the call, which also ends the stream.
 
-The app talks to the daemon over `STREAM START|STOP|AUTO` (`src/voice/bg_protocol.hpp`,
-`kVersion` 6). `STATUS` carries `stream=`, `stream_armed=`, `stream_viewers=`,
-`stream_fps=`, `stream_kbps=` and `stream_dave=` for the call screen.
+The app talks to the daemon over `STREAM START|STOP|AUTO|SOURCE|PRESET` and
+`PRESENCE YIELD` (`src/voice/bg_protocol.hpp`, `kVersion` 6). `STATUS` carries
+`stream=`, `stream_armed=`, `stream_viewers=`, `stream_fps=`, `stream_kbps=`
+and `stream_dave=` for the call screen. The Streaming settings page offers the
+source and the four quality presets (720p30, 720p60, 1080p30, 1080p60); a
+change applies to the next start.
 
 The daemon logs the stream to `/data/ps5discord/stream.log` (redacted like
 `bg-voice.log`).
