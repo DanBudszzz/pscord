@@ -113,7 +113,8 @@ static const char PRELUDE_AC[] =
     "m=c[k]&&c[k].exports;if(m&&m.MenuListItemPS){RN=m;break;}}}"
     "    if(!RN||!RN.MenuListItemPS)return;"
     "    var MLI=RN.MenuListItemPS,Picker=RN.Picker,PopupCTA=UI.PopupCTA;"
-    "    var Q=['720p30','720p60','1080p30','1080p60'],API='http://127.0.0.1:9191/api/';"
+    "    var Q=['720p30','720p60','1080p30','1080p60'],S=['Game only','Whole screen'],"
+    "API='http://127.0.0.1:9191/api/';"
     "    function useStatus(){"
     "      var s=R.useState(globalThis.__dngState||{state:'idle',paused:false,preset:0});"
     "      var refresh=R.useCallback(function(){"
@@ -131,10 +132,11 @@ static const char PRELUDE_AC[] =
     "    function DngGoLive(p){"
     "      var ch=useChannel(),st=useStatus(),s=st[0],refresh=st[1];"
     "      if(!ch||ch.channelType!=='DISCORD'||!ch.isChannelActive)return null;"
-    "      var live=(s.state==='live'||s.state==='connecting'),q=Q[s.preset]||Q[0];"
+    "      var live=(s.state==='live'||s.state==='connecting'),q=Q[s.preset]||Q[0],"
+    "sc=s.source==='screen'?1:0;"
     "      var vc=(typeof s.viewer_count==='number')?s.viewer_count:null;"
     "      var status=s.state==='live'?((s.paused?'Paused':'\u25cf LIVE')+' \u00b7 "
-    "'+q+(vc!==null?' \u00b7 '+vc+(vc===1?' viewer':' viewers'):''))"
+    "'+q+(sc?' \u00b7 Screen':'')+(vc!==null?' \u00b7 '+vc+(vc===1?' viewer':' viewers'):''))"
     "                :s.state==='connecting'?'Connecting\u2026':'Not streaming';"
     "      var items=["
     "        J.jsx(MLI.Button,{label:live?'Stop Go Live':'Go "
@@ -149,7 +151,12 @@ static const char PRELUDE_AC[] =
     "Quality',value:s.preset,disabled:live,testID:'dng-go-live-quality',allowFontScaling:fs,"
     "          onValueChange:function(v){post('preset?i='+v,refresh);},"
     "          children:Q.map(function(t,i){return "
-    "J.jsx(Picker.Item,{label:t,value:i,testID:'dng-quality-'+t},t);})},'quality')"
+    "J.jsx(Picker.Item,{label:t,value:i,testID:'dng-quality-'+t},t);})},'quality'),"
+    "        J.jsx(MLI.Dropdown,{label:'Stream "
+    "Source',value:sc,disabled:live,testID:'dng-go-live-source',allowFontScaling:fs,"
+    "          onValueChange:function(v){post('source?screen='+v,refresh);},"
+    "          children:S.map(function(t,i){return "
+    "J.jsx(Picker.Item,{label:t,value:i,testID:'dng-source-'+i},t);})},'source')"
     "      ];"
     "      return "
     "J.jsx(PopupCTA,{style:p.style,icon:'share_screen',indicatorIcon:live?'active':'none',"
@@ -370,8 +377,9 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget, fn_remote_mmap_rwx_t r_
     }
     prefault_ac_dst(shell_pid, r_write, ac_dst);
 
-    /* Pack cave + JS prelude into one RWX cave (0x2000 bytes) */
-    const size_t cave_sz = 0x2000u;
+    /* Pack cave + JS prelude into one RWX cave. The prelude gets 0x1000 at
+     * 0x1000 and has grown past the old 0x2000 mapping, so leave it 0x2000. */
+    const size_t cave_sz = 0x3000u;
     uintptr_t cave = r_mmap(shell_pid, gadget, cave_sz);
     if (!cave)
         return -1;
