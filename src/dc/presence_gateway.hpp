@@ -73,6 +73,13 @@ bool stream_auto();
 // session needs a connection for that even when no title is running.
 bool stream_wanted();
 
+// The app hands the voice state to the daemon when the player presses Go Live,
+// so the daemon can create the stream on its own gateway while the app keeps
+// running in the background. While yielded the daemon behaves as if the app had
+// closed for presence and voice, but the app still relays call audio.
+void set_presence_yield(bool on);
+bool presence_yielded();
+
 struct StreamSummary
 {
     bool armed = false; // auto-start armed

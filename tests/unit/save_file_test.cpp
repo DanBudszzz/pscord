@@ -85,6 +85,7 @@ TEST(Settings, RoundTripsEveryField)
     settings.hint_size = 2;
     settings.concept_index = 7;
     settings.stream_screen = true;
+    settings.stream_preset = 2;
     hui::Settings read;
     ASSERT_TRUE(hui::decode_settings(hui::encode_settings(settings), &read));
     EXPECT_EQ(read.music_volume, 3);
@@ -99,6 +100,7 @@ TEST(Settings, RoundTripsEveryField)
     EXPECT_EQ(read.hint_size, 2);
     EXPECT_EQ(read.concept_index, 7);
     EXPECT_TRUE(read.stream_screen);
+    EXPECT_EQ(read.stream_preset, 2);
     EXPECT_FLOAT_EQ(hui::Settings::gain(10), 1.0f);
     EXPECT_FLOAT_EQ(hui::Settings::gain(0), 0.0f);
 }
@@ -129,12 +131,13 @@ TEST(Settings, VersionFourDefaultsToGameOnly)
     hui::Settings settings;
     settings.stream_screen = true;
     std::string data = hui::encode_settings(settings);
-    // Version 4 had no stream source byte; an upgraded save reads as game only.
-    data.pop_back();
+    // Version 4 had neither the stream source nor the quality byte.
+    data.resize(data.size() - 2);
     data[0] = 4;
     hui::Settings read;
     ASSERT_TRUE(hui::decode_settings(data, &read));
     EXPECT_FALSE(read.stream_screen);
+    EXPECT_EQ(read.stream_preset, 0);
 }
 
 TEST(SaveFile, ListFilesPrefersTheIndex)

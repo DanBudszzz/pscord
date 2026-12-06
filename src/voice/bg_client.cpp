@@ -524,6 +524,36 @@ bool set_stream_source(bool whole_screen, std::string *error)
     return true;
 }
 
+bool set_stream_preset(int index, std::string *error)
+{
+    std::string reply;
+    if (!exchange(std::string("STREAM PRESET ") + std::to_string(index), &reply, 1000) ||
+        reply.rfind("OK", 0) != 0)
+    {
+        if (error)
+        {
+            *error = reply.empty() ? "no reply" : reply;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool set_presence_yield(bool on, std::string *error)
+{
+    std::string reply;
+    if (!exchange(std::string("PRESENCE YIELD ") + (on ? "1" : "0"), &reply, 1000) ||
+        reply.rfind("OK", 0) != 0)
+    {
+        if (error)
+        {
+            *error = reply.empty() ? "no reply" : reply;
+        }
+        return false;
+    }
+    return true;
+}
+
 std::string status_line()
 {
     std::string reply;

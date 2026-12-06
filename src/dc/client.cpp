@@ -1154,15 +1154,44 @@ void Client::set_voice_muted(bool muted)
 void Client::toggle_stream()
 {
     post(
-        [screen = stream_screen_]
+        [this, screen = stream_screen_, preset = stream_preset_]
         {
             if (!voice::bg::available())
             {
                 return;
             }
             voice::bg::set_stream_source(screen, nullptr);
+            voice::bg::set_stream_preset(preset, nullptr);
             const voice::Status live = voice::bg::live(voice::Engine::instance().status());
+            if (!live.stream_armed)
+            {
+                // Starting: hand voice to the daemon first so it can create the
+                // stream on its own gateway. The app keeps running and relaying
+                // call audio, so the player does not have to close it.
+                presence_yielded_ = true;
+                voice::bg::set_presence_yield(true, nullptr);
+            }
             voice::bg::set_stream_auto(!live.stream_armed, nullptr);
+            if (live.stream_armed)
+            {
+                // Stopping: take the channel back so the app owns voice again.
+                voice::bg::set_presence_yield(false, nullptr);
+                presence_yielded_ = false;
+                rejoin_voice();
+            }
+        });
+}
+
+void Client::set_stream_quality(int preset)
+{
+    stream_preset_ = preset;
+    post(
+        [preset]
+        {
+            if (voice::bg::available())
+            {
+                voice::bg::set_stream_preset(preset, nullptr);
+            }
         });
 }
 
@@ -1181,6 +1210,12 @@ void Client::set_stream_screen(bool whole_screen)
 
 void Client::maybe_start_voice()
 {
+    if (presence_yielded_)
+    {
+        // Go Live handed voice to the daemon; it owns the engine and will
+        // rejoin it with the fresh token from its own gateway.
+        return;
+    }
     if (voice_channel_.empty() || voice_session_.empty() || voice_token_.empty() ||
         voice_endpoint_.empty())
     {
@@ -1283,6 +1318,12 @@ void Client::voice_state(const void *state, const std::string &guild_id)
     }
     if (user != me_id_ || guild_id != voice_guild_)
     {
+        return;
+    }
+    if (presence_yielded_)
+    {
+        // The daemon is the voice state's owner while Go Live runs. Ignore our
+        // own updates so we do not send OP 4 and yank the call back.
         return;
     }
     if (channel.empty())

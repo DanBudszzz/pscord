@@ -49,6 +49,14 @@ bool set_stream_auto(bool on, std::string *error);
 // used by the next start; a running stream keeps the source it began with.
 bool set_stream_source(bool whole_screen, std::string *error);
 
+// Go Live quality: index into the daemon's four presets (720p30 ... 1080p60).
+// Applies to the next start, like the source.
+bool set_stream_preset(int index, std::string *error);
+
+// Hand the voice state to the daemon (true) so it can create the stream on its
+// own gateway while this app keeps running, or take it back (false).
+bool set_presence_yield(bool on, std::string *error);
+
 // One-line STATUS reply from the daemon, or empty on failure.
 std::string status_line();
 

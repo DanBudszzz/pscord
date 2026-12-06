@@ -530,6 +530,11 @@ std::string handle(const std::string& line) {
         log_line("quit");
         return "OK";
     }
+    if (parts[0] == "PRESENCE" && parts.size() == 3 && parts[1] == "YIELD") {
+        dc::presence::set_presence_yield(parts[2] == "1");
+        log_line("presence yield %s", parts[2].c_str());
+        return "OK";
+    }
     if (parts[0] == "MUTE" && parts.size() == 2) {
         voice::Engine::instance().set_muted(parts[1] == "1");
         return "OK";
@@ -567,6 +572,11 @@ std::string handle(const std::string& line) {
         if (parts[1] == "SOURCE" && parts.size() == 3) {
             dc::presence::set_stream_source(parts[2] == "screen");
             log_line("stream source %s", parts[2].c_str());
+            return "OK";
+        }
+        if (parts[1] == "PRESET" && parts.size() == 3) {
+            dc::presence::set_stream_preset(std::atoi(parts[2].c_str()));
+            log_line("stream preset %d", dc::presence::stream_preset());
             return "OK";
         }
         if (parts[1] == "STOP") {

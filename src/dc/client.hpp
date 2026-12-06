@@ -264,6 +264,9 @@ class Client
     // What the next Go Live start captures. Takes effect on the next arm, not
     // on a stream that is already running.
     void set_stream_screen(bool whole_screen);
+    // Stream quality for the next Go Live start: an index into the four
+    // presets (720p30, 720p60, 1080p30, 1080p60).
+    void set_stream_quality(int preset);
     void logout();
     // Closes a stuck gateway wait and connects again (loading / failed screen).
     void retry_connect();
@@ -348,6 +351,8 @@ class Client
     bool voice_wait_retried_ = false;
     bool voice_muted_ = false;
     bool stream_screen_ = false;
+    int stream_preset_ = 0;
+    bool presence_yielded_ = false;
     std::string me_id_;
     std::string invite_config_;
     std::string invite_counter_;

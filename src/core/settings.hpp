@@ -32,6 +32,24 @@ struct Settings
     int concept_index = 0;
     // Go Live captures the running game, or the whole screen (Home menu too).
     bool stream_screen = false;
+    // Go Live quality, an index into kStreamPresets; applies at the next start.
+    int stream_preset = 0;
+
+    struct StreamPreset
+    {
+        const char *label;
+        int width;
+        int height;
+        int fps;
+        int bitrate;
+    };
+    static constexpr int kStreamPresetCount = 4;
+    // Same four the Go Live card and the daemon's presets offer.
+    static constexpr StreamPreset kStreamPresets[kStreamPresetCount] = {
+        {"720p 30 fps", 1280, 720, 30, 6000000},
+        {"720p 60 fps", 1280, 720, 60, 8000000},
+        {"1080p 30 fps", 1920, 1080, 30, 10000000},
+        {"1080p 60 fps", 1920, 1080, 60, 12000000}};
 
     struct Resolution
     {

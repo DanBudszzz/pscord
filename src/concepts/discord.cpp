@@ -1361,7 +1361,7 @@ class Discord final : public app::Concept
         if (section == Section::sound)
             return 4;
         if (section == Section::streaming)
-            return 1;
+            return 2;
         if (section == Section::about)
             return 2;
         return 0;
@@ -1373,7 +1373,17 @@ class Discord final : public app::Concept
         const Section section = static_cast<Section>(settings_section_);
         if (section == Section::streaming)
         {
-            settings.stream_screen = step == 0 ? !settings.stream_screen : step > 0;
+            if (row == 0)
+            {
+                settings.stream_screen = step == 0 ? !settings.stream_screen : step > 0;
+            }
+            else
+            {
+                const int count = Settings::kStreamPresetCount;
+                const int next =
+                    step == 0 ? settings.stream_preset + 1 : settings.stream_preset + step;
+                settings.stream_preset = (next % count + count) % count;
+            }
         }
         else if (row == 0)
         {
@@ -1461,11 +1471,13 @@ class Discord final : public app::Concept
         else if ((section == Section::sound || section == Section::streaming) &&
                  (input.nav == Direction::left || input.nav == Direction::right))
         {
-            change_setting(settings_row_,
-                           section == Section::sound && settings_row_ == 0
-                               ? (input.nav == Direction::right ? 1 : -1)
-                               : 0,
-                           feedback);
+            int step = 0;
+            if ((section == Section::sound && settings_row_ == 0) ||
+                (section == Section::streaming && settings_row_ == 1))
+            {
+                step = input.nav == Direction::right ? 1 : -1;
+            }
+            change_setting(settings_row_, step, feedback);
         }
     }
 
@@ -1595,21 +1607,36 @@ class Discord final : public app::Concept
         }
         case Section::streaming:
         {
-            const Rect row{x, y, w, 72};
-            ui::text(over, fonts.semibold, T("Stream source"), row.x + 4, row.y + 30, 22,
+            const Rect source{x, y, w, 72};
+            ui::text(over, fonts.semibold, T("Stream source"), source.x + 4, source.y + 30, 22,
                      palette::header);
             ui::text(over, fonts.regular, T(settings.stream_screen ? "Whole screen" : "Game only"),
-                     row.x + w - 4, row.y + 30, 22,
+                     source.x + w - 4, source.y + 30, 22,
                      settings.stream_screen ? palette::blurple : palette::normal,
                      gfx::Align::right);
             ui::text(over, fonts.regular,
                      T(settings.stream_screen
                            ? "The Home menu and other system screens stay in the stream."
                            : "Only the running game is streamed; Go Live pauses on the Home menu."),
-                     row.x + 4, row.y + 58, 17, palette::muted);
-            over.line(row.x, row.y + row.h, row.x + w, row.y + row.h, 2, palette::divider);
+                     source.x + 4, source.y + 58, 17, palette::muted);
+            over.line(source.x, source.y + source.h, source.x + w, source.y + source.h, 2,
+                      palette::divider);
             if (settings_content_ && settings_row_ == 0)
-                draw_focus_ring(over, {row.x - 8, row.y + 4, row.w + 16, row.h - 8}, 8);
+                draw_focus_ring(over, {source.x - 8, source.y + 4, source.w + 16, source.h - 8}, 8);
+
+            const Rect quality{x, y + 84, w, 72};
+            ui::text(over, fonts.semibold, T("Stream quality"), quality.x + 4, quality.y + 30, 22,
+                     palette::header);
+            ui::text(over, fonts.regular, T(Settings::kStreamPresets[settings.stream_preset].label),
+                     quality.x + w - 4, quality.y + 30, 22, palette::blurple, gfx::Align::right);
+            ui::text(over, fonts.regular,
+                     T("Higher quality uses more upload bandwidth. Applies to the next stream."),
+                     quality.x + 4, quality.y + 58, 17, palette::muted);
+            over.line(quality.x, quality.y + quality.h, quality.x + w, quality.y + quality.h, 2,
+                      palette::divider);
+            if (settings_content_ && settings_row_ == 1)
+                draw_focus_ring(over, {quality.x - 8, quality.y + 4, quality.w + 16, quality.h - 8},
+                                8);
             break;
         }
         case Section::about:

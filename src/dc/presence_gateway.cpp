@@ -9,6 +9,7 @@
 #include "dc/stream_policy.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -132,6 +133,10 @@ struct StreamState
 StreamState g_stream;
 std::mutex g_rejoin_mu;
 std::function<void(const VoiceRejoin &)> g_rejoin;
+// The app sets this when it hands Go Live to the daemon. It is the difference
+// between "the app is in front and owns voice" and "the app is in front but has
+// stepped aside so the daemon can stream".
+std::atomic<bool> g_presence_yielded{false};
 
 // Whether a gateway session is worth holding for this console state. With a
 // title it is (presence is the point); without one it is only worth it when
@@ -279,15 +284,42 @@ bool run_session(const std::function<std::string()> &token_fn,
         voice_claim_sent = false;
     };
 
+    // A Go Live that is armed needs this session even while the app is in
+    // front: the app cannot create a stream itself, and leaving it running is
+    // what the player expects. Presence and call audio still belong to the app
+    // until it goes away, so the session stays quiet about both.
+    VoiceRejoin pending_rejoin;
+    bool have_pending_rejoin = false;
+
     for (;;)
     {
         const auto now = Clock::now();
         if (now >= next_app_check)
         {
-            app_here = app_running();
+            const bool was_here = app_here;
+            // A yielded app is still running, but it has handed voice and
+            // presence over: from this session's point of view it may as well
+            // have closed.
+            app_here = app_running() && !g_presence_yielded.load(std::memory_order_relaxed);
             next_app_check = now + std::chrono::seconds(2);
+            if (was_here && !app_here && have_pending_rejoin)
+            {
+                // The app just left, taking its voice session with it: hand the
+                // token this connection was given to the voice engine now.
+                std::function<void(const VoiceRejoin &)> handler;
+                {
+                    std::lock_guard<std::mutex> hold(g_rejoin_mu);
+                    handler = g_rejoin;
+                }
+                if (handler)
+                {
+                    handler(pending_rejoin);
+                    std::printf("[presence] voice rejoined after the app left\n");
+                }
+                have_pending_rejoin = false;
+            }
         }
-        if (app_here || token_fn() != token)
+        if ((app_here && !stream_wanted()) || token_fn() != token)
         {
             std::printf("[presence] background session yields to the app\n");
             leave();
@@ -399,10 +431,17 @@ bool run_session(const std::function<std::string()> &token_fn,
                                 std::lock_guard<std::mutex> hold(g_rejoin_mu);
                                 handler = g_rejoin;
                             }
-                            if (handler)
+                            if (handler && !app_here)
                             {
                                 handler(info);
                                 std::printf("[presence] voice rejoined for background Go Live\n");
+                            }
+                            else if (app_here)
+                            {
+                                // The app is playing the call: keep the token so
+                                // the voice engine can take over when it leaves.
+                                pending_rejoin = info;
+                                have_pending_rejoin = true;
                             }
                         }
                     }
@@ -629,14 +668,14 @@ bool run_session(const std::function<std::string()> &token_fn,
             const bool icon_ready = take_icon_update();
             const bool changed = game.title_id != active_tid;
             const std::int64_t stamp = now_ms();
-            if (changed)
+            const bool should_send = changed || icon_ready || game.title_id != sent_tid ||
+                                     stamp - last_send >= kRefreshMs;
+            // The app owns presence while it is in front; a second activity
+            // update from this session would make the two fight over the card.
+            if (!app_here && should_send)
             {
                 active_tid = game.title_id;
                 started_ms = stamp;
-            }
-            if (changed || icon_ready || game.title_id != sent_tid ||
-                stamp - last_send >= kRefreshMs)
-            {
                 const std::string icon =
                     game.valid() ? icon_asset(game.title_id, token) : std::string();
                 ws.send_text(update_payload(game, started_ms, icon));
@@ -671,28 +710,21 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
     std::string active_tid;
     std::int64_t started_ms = 0;
     int backoff = 5;
-    // One line per arming, not one per idle tick.
-    bool waiting_said = false;
 
     for (;;)
     {
         // While the app is alive it owns presence; a second session would only
-        // race it for the same activity.
-        if (app_running())
+        // race it for the same activity. Go Live is the exception: the app hands
+        // voice over (presence_yield) so only a gateway session can create the
+        // stream. The session then stays quiet about presence (see the poll
+        // below) so the card does not flicker between the two.
+        const bool app_holds = app_running() && !g_presence_yielded.load(std::memory_order_relaxed);
+        if (app_holds && !stream_wanted())
         {
             active_tid.clear();
-            if (!waiting_said && stream_wanted())
-            {
-                // Go Live was pressed but the app still holds the connection.
-                // The stream starts once the player leaves the app; say so in
-                // the log instead of looking like a button that does nothing.
-                std::printf("[presence] Go Live armed; the app still owns presence\n");
-                waiting_said = true;
-            }
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
             continue;
         }
-        waiting_said = false;
 
         const std::string token = token_fn();
         if (token.empty())
@@ -809,6 +841,17 @@ bool stream_wanted()
 {
     std::lock_guard<std::mutex> hold(g_stream.mu);
     return g_stream.auto_start || g_stream.want_start;
+}
+
+void set_presence_yield(bool on)
+{
+    g_presence_yielded.store(on, std::memory_order_relaxed);
+    std::printf("[presence] app %s the call to the daemon\n", on ? "handed" : "took back");
+}
+
+bool presence_yielded()
+{
+    return g_presence_yielded.load(std::memory_order_relaxed);
 }
 
 StreamSummary stream_summary()

@@ -248,6 +248,7 @@ int main()
                                  "/data/ps5discord/token.txt");
     dc::Client::instance().start_web(8090);
     dc::Client::instance().set_stream_screen(shell.settings().stream_screen);
+    dc::Client::instance().set_stream_quality(shell.settings().stream_preset);
     update::Updater::instance().start(version, kUpdateManifest, "/data/ps5discord/update");
     sys::log("[HUI] version %s designs=%zu", version.empty() ? "unknown" : version.c_str(),
              shell.concept_count());
@@ -326,6 +327,7 @@ int main()
             input_settings.swap_confirm = settings.swap_confirm;
             tracker.set_settings(input_settings);
             dc::Client::instance().set_stream_screen(settings.stream_screen);
+            dc::Client::instance().set_stream_quality(settings.stream_preset);
         }
         const app::Feedback &feedback = shell.feedback();
         for (const audio::CueEvent &event : feedback.cues)
