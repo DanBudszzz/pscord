@@ -8,6 +8,10 @@ installed on disk and no system file is modified.
 This feature is **off by default**. It runs code inside `SceShellUI` and is
 only verifiable on a console, so it stays behind an opt-in flag.
 
+> **Not available on your firmware?** The daemon also serves a
+> firmware-independent phone remote on `http://<PS5-IP>:9192/`; see
+> [REMOTE.md](REMOTE.md). It needs no HBC patch and works during games.
+
 ## What it does
 
 The card appears in Game Base → Discord while a game is running:
