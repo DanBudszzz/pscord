@@ -77,6 +77,14 @@ its game detection into the session; frames are dropped and the stream is
 paused (`OP 22`) whenever no game is running, and a keyframe is requested when
 video resumes or a viewer asks for one (`RTCP PLI`).
 
+The capture source is selectable. **Game only** (the default) opens Avcap2's
+title surface; it ends with `0x81950009` when the Home menu takes focus, which
+the session treats as a pause and retries. **Whole screen** asks for the
+composited scan-in tap instead, so the Home menu and system UI stay in the
+stream; it is enabled only for SDR output and falls back to the game surface if
+the firmware refuses the tap. See `docs/GAMEBASE.md` for the card and
+`docs/LPZ_FRAMEGEN.md` for how the choice interacts with frame generation.
+
 Capture is firmware-specific and console-only: `stream_avcap.c` loads the
 system video-encoder module, allocates encoder memory, opens video and audio
 encoder handles and reads Annex-B access units, with the `SCREEN_SHARE`

@@ -17,15 +17,21 @@ The card appears in Game Base → Discord while a game is running:
 - A status line shows `LIVE · 1080p60 · 2 viewers`, `Paused` or `Not streaming`.
 - **Stream Quality** offers 720p30, 720p60, 1080p30 and 1080p60. It is
   disabled while a stream is running; the next start uses the new preset.
+- **Stream Source** chooses **Game only** (the running title; the stream pauses
+  while the Home menu has focus) or **Whole screen** (the composited console
+  output, Home menu included). Disabled while a stream is running; the next
+  start uses the new source. Whole-screen capture is only enabled for SDR
+  output; on HDR it falls back to the game surface.
 
 The card talks to the daemon over a small loopback HTTP API (the daemon already
 listens on `127.0.0.1:9191` for the app):
 
 | Request | Effect |
 | --- | --- |
-| `GET /api/status` | JSON: `state`, `paused`, `preset`, `viewer_count`, `fps`, `bitrate_kbps`, `dave`, `armed`, `in_call`, `error` |
+| `GET /api/status` | JSON: `state`, `paused`, `preset`, `viewer_count`, `fps`, `bitrate_kbps`, `dave`, `armed`, `in_call`, `source`, `error` |
 | `POST /api/toggle` | start the stream if idle and in a call, stop it otherwise |
 | `POST /api/preset?i=N` | choose a quality preset (0–3) |
+| `POST /api/source?screen=1` | capture the whole screen (`0` = game only) |
 
 Requests are accepted only while the feature is enabled. A request carrying a
 foreign `Origin:` header is rejected, so a web page cannot toggle the stream.
