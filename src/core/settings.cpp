@@ -13,7 +13,7 @@ namespace hui
 
 namespace
 {
-constexpr std::uint8_t kVersion = 4; // 2 and 3 saved a language; 4 is English only
+constexpr std::uint8_t kVersion = 5; // 4 dropped the language byte; 5 adds the stream source
 } // namespace
 
 std::string encode_settings(const Settings &settings)
@@ -31,6 +31,7 @@ std::string encode_settings(const Settings &settings)
     w.put(static_cast<std::uint8_t>(settings.resolution));
     w.put(static_cast<std::uint8_t>(settings.hint_size));
     w.put(static_cast<std::uint8_t>(settings.concept_index));
+    w.put_bool(settings.stream_screen);
     return w.data();
 }
 
@@ -54,6 +55,8 @@ bool decode_settings(std::string_view data, Settings *settings)
     s.concept_index = r.get<std::uint8_t>();
     if (version >= 2 && version < 4)
         r.get<std::uint8_t>(); // the language byte older versions saved
+    if (version >= 5)
+        s.stream_screen = r.get_bool();
     if (!r.finished())
         return false;
     *settings = s;

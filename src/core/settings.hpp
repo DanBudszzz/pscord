@@ -30,6 +30,8 @@ struct Settings
     int hint_size = 1;
     // The design shown when the app opens (index into the concept list).
     int concept_index = 0;
+    // Go Live captures the running game, or the whole screen (Home menu too).
+    bool stream_screen = false;
 
     struct Resolution
     {

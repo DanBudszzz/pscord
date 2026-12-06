@@ -57,6 +57,9 @@ void set_voice_rejoin(std::function<void(const VoiceRejoin &)> handler);
 void set_stream_options(const dc::stream::Options &options);
 void set_stream_preset(int index);
 int stream_preset();
+// Capture the running game only, or the whole screen (Home menu included).
+// Applied to the next start; a running stream keeps its source.
+void set_stream_source(bool whole_screen);
 
 // Asks for a stream to start (true) or stop (false). A start waits until the
 // gateway has both STREAM_CREATE and STREAM_SERVER_UPDATE.
@@ -72,6 +75,7 @@ struct StreamSummary
     bool active = false;
     bool in_call = false; // the daemon knows a voice channel to publish to
     int preset = 0;
+    bool whole_screen = false;
     dc::stream::Phase phase = dc::stream::Phase::idle;
     bool dave = false;
     unsigned fps = 0;

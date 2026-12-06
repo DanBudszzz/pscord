@@ -1154,14 +1154,28 @@ void Client::set_voice_muted(bool muted)
 void Client::toggle_stream()
 {
     post(
-        []
+        [screen = stream_screen_]
         {
             if (!voice::bg::available())
             {
                 return;
             }
+            voice::bg::set_stream_source(screen, nullptr);
             const voice::Status live = voice::bg::live(voice::Engine::instance().status());
             voice::bg::set_stream_auto(!live.stream_armed, nullptr);
+        });
+}
+
+void Client::set_stream_screen(bool whole_screen)
+{
+    stream_screen_ = whole_screen;
+    post(
+        [whole_screen]
+        {
+            if (voice::bg::available())
+            {
+                voice::bg::set_stream_source(whole_screen, nullptr);
+            }
         });
 }
 

@@ -497,11 +497,16 @@ bool run_session(const std::function<std::string()> &token_fn,
                 std::lock_guard<std::mutex> hold(g_stream.mu);
                 armed = g_stream.auto_start;
                 requested = g_stream.want_start;
-                want = requested || (armed && game_valid);
                 options = g_stream.options;
                 guild = g_stream.guild_id;
                 channel = g_stream.channel_id;
             }
+            const bool running = dc::stream::Session::instance().running();
+            // Whole-screen mode keeps a running stream alive after the game
+            // closes, so the call keeps seeing the console instead of ending.
+            want = requested ||
+                   (armed &&
+                    (game_valid || (options.source == dc::stream::Source::screen && running)));
             if (!armed && !requested)
             {
                 // The user disarmed (or was disarmed after a rejection): the
@@ -509,7 +514,6 @@ bool run_session(const std::function<std::string()> &token_fn,
                 stream_failures = 0;
                 next_stream_retry = Clock::now();
             }
-            const bool running = dc::stream::Session::instance().running();
             const auto status = dc::stream::Session::instance().status();
 
             // Discord needs a voice state owned by this gateway session before
@@ -732,7 +736,15 @@ void set_stream_preset(int index)
     }
     std::lock_guard<std::mutex> hold(g_stream.mu);
     g_stream.preset = index;
+    const dc::stream::Source source = g_stream.options.source;
     g_stream.options = kPresets[index];
+    g_stream.options.source = source;
+}
+
+void set_stream_source(bool whole_screen)
+{
+    std::lock_guard<std::mutex> hold(g_stream.mu);
+    g_stream.options.source = whole_screen ? dc::stream::Source::screen : dc::stream::Source::game;
 }
 
 int stream_preset()
@@ -775,6 +787,7 @@ StreamSummary stream_summary()
         out.viewers = g_stream.viewers;
         out.in_call = !g_stream.voice_session.empty() && !g_stream.channel_id.empty();
         out.preset = g_stream.preset;
+        out.whole_screen = g_stream.options.source == dc::stream::Source::screen;
     }
     return out;
 }

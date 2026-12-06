@@ -84,11 +84,11 @@ std::string status_json()
     std::snprintf(buf, sizeof(buf),
                   "{\"state\":\"%s\",\"paused\":%s,\"preset\":%d,\"viewer_count\":%u,"
                   "\"fps\":%u,\"bitrate_kbps\":%u,\"dave\":%s,\"armed\":%s,"
-                  "\"in_call\":%s,\"error\":\"%s\"}",
+                  "\"in_call\":%s,\"source\":\"%s\",\"error\":\"%s\"}",
                   state_name(stream.phase), paused ? "true" : "false", stream.preset,
                   stream.viewers, stream.fps, stream.kbps, stream.dave ? "true" : "false",
                   stream.armed ? "true" : "false", stream.in_call ? "true" : "false",
-                  json_text(stream.error).c_str());
+                  stream.whole_screen ? "screen" : "game", json_text(stream.error).c_str());
     return buf;
 }
 
@@ -220,6 +220,12 @@ bool handle_http(int fd, const std::string &raw)
     if (post && path.rfind("/api/preset", 0) == 0)
     {
         dc::presence::set_stream_preset(query_int(path, "i"));
+        send_response(fd, 200, status_json());
+        return true;
+    }
+    if (post && path.rfind("/api/source", 0) == 0)
+    {
+        dc::presence::set_stream_source(query_int(path, "screen") != 0);
         send_response(fd, 200, status_json());
         return true;
     }

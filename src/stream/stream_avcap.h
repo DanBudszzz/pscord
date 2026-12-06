@@ -17,7 +17,24 @@ typedef struct stream_avcap_cfg
     uint32_t fps;       /* 30 or 60 */
     uint32_t bitrate;   /* bps, e.g. 5000000 */
     uint32_t audio_bps; /* Opus bitrate, e.g. 128000 */
+    uint32_t source;    /* STREAM_AVCAP_SOURCE_GAME or _SCREEN */
 } stream_avcap_cfg_t;
+
+#define STREAM_AVCAP_SOURCE_GAME 0u
+#define STREAM_AVCAP_SOURCE_SCREEN 1u
+
+/* Scan-in tap selector for the field at block offset 0x2a4. 1 is the title's
+ * own surface (capture ends when it loses focus); 2 is the composited screen
+ * that still shows the Home menu. The composited value comes from ps5-mcp's
+ * firmware 13.00 finding (2 = composited, 3 = app surface) and is only tested
+ * with SDR output there, so keep the proven selector for every other mode. */
+static inline uint32_t stream_avcap_tap_selector(uint32_t vout_mode, uint32_t source)
+{
+    const uint32_t game = (vout_mode & 1u) ? 5u : ((vout_mode & 2u) ? 7u : 1u);
+    if (source == STREAM_AVCAP_SOURCE_SCREEN && (vout_mode & 3u) == 0u)
+        return 2u;
+    return game;
+}
 
 typedef struct stream_avcap stream_avcap_t;
 

@@ -18,6 +18,12 @@
 namespace dc::stream
 {
 
+enum class Source
+{
+    game,  // the running title's surface; capture ends when it loses focus
+    screen // the composited screen, Home menu and system UI included
+};
+
 struct Options
 {
     std::uint32_t width = 1280;
@@ -25,6 +31,7 @@ struct Options
     std::uint32_t fps = 30;
     std::uint32_t bitrate = 6000000; // bps
     std::uint32_t audio_bitrate = 128000;
+    Source source = Source::game;
 };
 
 // What STREAM_CREATE and the daemon's voice session provide.

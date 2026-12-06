@@ -386,6 +386,14 @@ static int open_video_1360(stream_avcap_t *c, uint32_t mode, uint32_t feature)
     uint8_t blk[0x2e8], buf1[0x20], buf2[0x20];
     const int have_bufs = (avcap_query_buffers(buf1, buf2, cfg, mode, feature) == 0);
 
+    if (cfg->source == STREAM_AVCAP_SOURCE_SCREEN)
+    {
+        // This layout keeps the scan-in selector inside the 0x2a4 sub-block
+        // that also carries the audio companion, and no composited value has
+        // been mapped for it. Stay on the game surface instead of guessing.
+        slog("[avcap] whole-screen capture is not mapped on 13.60+; using the game surface\n");
+    }
+
     if (g_av.EnableScanInEncode)
     {
         int s = g_av.EnableScanInEncode();
@@ -627,10 +635,20 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg)
         memcpy(blk + 0x198 + delta, c->enc_mem, 0x50);
         put64(blk + 0x1e8 + delta, 8);
         put32(blk + 0x2a0 + delta, vout_mode);
-        put32(blk + 0x2a4 + delta, (vout_mode & 1) ? 5 : ((vout_mode & 2) ? 7 : 1));
+        put32(blk + 0x2a4 + delta, stream_avcap_tap_selector(vout_mode, cfg->source));
         blk[0x2b4 + delta] = 1;
 
         rc = g_av.OpenVideo(&c->vh, blk, 0);
+        if (rc < 0 && cfg->source == STREAM_AVCAP_SOURCE_SCREEN)
+        {
+            // The composited tap is only verified on another firmware; if this
+            // one refuses it, keep the stream alive on the game surface rather
+            // than ending Go Live.
+            slog("[avcap] composite screen tap refused (%#x); using the game surface\n", rc);
+            put32(blk + 0x2a4 + delta,
+                  stream_avcap_tap_selector(vout_mode, STREAM_AVCAP_SOURCE_GAME));
+            rc = g_av.OpenVideo(&c->vh, blk, 0);
+        }
         if (rc < 0)
         {
             slog("[avcap] OpenVideo(%ux%u@%u %u bps) failed: %#x\n", cfg->width, cfg->height,

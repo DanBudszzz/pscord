@@ -45,6 +45,10 @@ bool set_muted(bool muted, std::string *error);
 // one starts, and stops when the player leaves voice.
 bool set_stream_auto(bool on, std::string *error);
 
+// Capture the whole screen instead of only the running game. The choice is
+// used by the next start; a running stream keeps the source it began with.
+bool set_stream_source(bool whole_screen, std::string *error);
+
 // One-line STATUS reply from the daemon, or empty on failure.
 std::string status_line();
 

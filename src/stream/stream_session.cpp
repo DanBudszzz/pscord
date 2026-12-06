@@ -226,9 +226,12 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        if (n > 0 && !game_running.load(std::memory_order_relaxed))
+        if (n > 0 && options.source == Source::game &&
+            !game_running.load(std::memory_order_relaxed))
         {
-            // The Home screen encodes black frames; never broadcast those.
+            // The app surface encodes black frames once the Home screen has
+            // focus; never broadcast those. Screen mode captures the composited
+            // screen deliberately, so it keeps the frames.
             n = 0;
         }
         if (n == 0)
@@ -419,6 +422,7 @@ void Session::Impl::run()
     cfg.fps = o.fps;
     cfg.bitrate = o.bitrate;
     cfg.audio_bps = o.audio_bitrate;
+    cfg.source = o.source == Source::screen ? STREAM_AVCAP_SOURCE_SCREEN : STREAM_AVCAP_SOURCE_GAME;
 
     stream_avcap_t *cap = nullptr;
     std::thread video;
@@ -460,7 +464,8 @@ void Session::Impl::run()
         pumps = true;
         next_capture_ms = 0;
         set_live();
-        slog("[stream] live at %ux%u@%u, %u bps\n", o.width, o.height, o.fps, o.bitrate);
+        slog("[stream] live at %ux%u@%u, %u bps (%s)\n", o.width, o.height, o.fps, o.bitrate,
+             o.source == Source::screen ? "whole screen" : "game");
     };
 
     while (!stop.load(std::memory_order_relaxed))

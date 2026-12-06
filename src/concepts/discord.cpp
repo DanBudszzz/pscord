@@ -1343,6 +1343,7 @@ class Discord final : public app::Concept
     {
         account,
         sound,
+        streaming,
         about,
         logout,
         count
@@ -1350,7 +1351,8 @@ class Discord final : public app::Concept
 
     static const char *section_name(Section section)
     {
-        constexpr const char *kNames[] = {"My Account", "Sound & Controls", "About", "Log Out"};
+        constexpr const char *kNames[] = {"My Account", "Sound & Controls", "Streaming", "About",
+                                          "Log Out"};
         return T(kNames[static_cast<int>(section)]);
     }
 
@@ -1358,6 +1360,8 @@ class Discord final : public app::Concept
     {
         if (section == Section::sound)
             return 4;
+        if (section == Section::streaming)
+            return 1;
         if (section == Section::about)
             return 2;
         return 0;
@@ -1366,7 +1370,12 @@ class Discord final : public app::Concept
     void change_setting(int row, int step, app::Feedback &feedback)
     {
         Settings &settings = context_.settings;
-        if (row == 0)
+        const Section section = static_cast<Section>(settings_section_);
+        if (section == Section::streaming)
+        {
+            settings.stream_screen = step == 0 ? !settings.stream_screen : step > 0;
+        }
+        else if (row == 0)
         {
             const int volume =
                 step == 0 ? (settings.ui_volume > 0 ? 0 : 7) : settings.ui_volume + step;
@@ -1430,7 +1439,7 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::modal_close);
         }
         else if (input.is_pressed(Action::back) ||
-                 (input.nav == Direction::left &&
+                 (input.nav == Direction::left && section != Section::streaming &&
                   (section != Section::sound || settings_row_ != 0)))
         {
             settings_content_ = false;
@@ -1449,11 +1458,13 @@ class Discord final : public app::Concept
             }
             change_setting(settings_row_, 0, feedback);
         }
-        else if (section == Section::sound &&
+        else if ((section == Section::sound || section == Section::streaming) &&
                  (input.nav == Direction::left || input.nav == Direction::right))
         {
             change_setting(settings_row_,
-                           settings_row_ == 0 ? (input.nav == Direction::right ? 1 : -1) : 0,
+                           section == Section::sound && settings_row_ == 0
+                               ? (input.nav == Direction::right ? 1 : -1)
+                               : 0,
                            feedback);
         }
     }
@@ -1502,6 +1513,7 @@ class Discord final : public app::Concept
         y += 24;
         group("APP SETTINGS");
         item(Section::sound);
+        item(Section::streaming);
         item(Section::about);
         over.line(nav_x + 10, y + 4, nav_x + nav_w - 10, y + 4, 2, palette::divider);
         y += 20;
@@ -1579,6 +1591,25 @@ class Discord final : public app::Concept
                     draw_focus_ring(over, {row.x - 8, row.y + 4, row.w + 16, row.h - 8}, 8);
                 y += 84;
             }
+            break;
+        }
+        case Section::streaming:
+        {
+            const Rect row{x, y, w, 72};
+            ui::text(over, fonts.semibold, T("Stream source"), row.x + 4, row.y + 30, 22,
+                     palette::header);
+            ui::text(over, fonts.regular, T(settings.stream_screen ? "Whole screen" : "Game only"),
+                     row.x + w - 4, row.y + 30, 22,
+                     settings.stream_screen ? palette::blurple : palette::normal,
+                     gfx::Align::right);
+            ui::text(over, fonts.regular,
+                     T(settings.stream_screen
+                           ? "The Home menu and other system screens stay in the stream."
+                           : "Only the running game is streamed; Go Live pauses on the Home menu."),
+                     row.x + 4, row.y + 58, 17, palette::muted);
+            over.line(row.x, row.y + row.h, row.x + w, row.y + row.h, 2, palette::divider);
+            if (settings_content_ && settings_row_ == 0)
+                draw_focus_ring(over, {row.x - 8, row.y + 4, row.w + 16, row.h - 8}, 8);
             break;
         }
         case Section::about:

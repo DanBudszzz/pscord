@@ -545,6 +545,10 @@ std::string handle(const std::string& line) {
             if (parts.size() >= 4 && parts[3] == "60") {
                 options.fps = 60;
             }
+            // START predates the source setting; keep whatever the app chose.
+            options.source = dc::presence::stream_summary().whole_screen
+                                 ? dc::stream::Source::screen
+                                 : dc::stream::Source::game;
             {
                 // Go Live needs the channel the app joined.
                 std::lock_guard<std::mutex> hold(g_voice_mu);
@@ -556,7 +560,13 @@ std::string handle(const std::string& line) {
             }
             dc::presence::set_stream_options(options);
             dc::presence::request_stream(true);
-            log_line("stream start %ux%u@%u", options.width, options.height, options.fps);
+            log_line("stream start %ux%u@%u %s", options.width, options.height, options.fps,
+                     options.source == dc::stream::Source::screen ? "screen" : "game");
+            return "OK";
+        }
+        if (parts[1] == "SOURCE" && parts.size() == 3) {
+            dc::presence::set_stream_source(parts[2] == "screen");
+            log_line("stream source %s", parts[2].c_str());
             return "OK";
         }
         if (parts[1] == "STOP") {

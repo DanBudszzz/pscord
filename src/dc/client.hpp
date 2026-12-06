@@ -261,6 +261,9 @@ class Client
     // Arms Go Live: the daemon publishes the running game to the call until
     // this is called again or the player leaves voice.
     void toggle_stream();
+    // What the next Go Live start captures. Takes effect on the next arm, not
+    // on a stream that is already running.
+    void set_stream_screen(bool whole_screen);
     void logout();
     // Closes a stuck gateway wait and connects again (loading / failed screen).
     void retry_connect();
@@ -344,6 +347,7 @@ class Client
     std::chrono::steady_clock::time_point voice_wait_since_{}; // op 4 sent, engine not armed yet
     bool voice_wait_retried_ = false;
     bool voice_muted_ = false;
+    bool stream_screen_ = false;
     std::string me_id_;
     std::string invite_config_;
     std::string invite_counter_;

@@ -508,6 +508,22 @@ bool set_stream_auto(bool on, std::string *error)
     return true;
 }
 
+bool set_stream_source(bool whole_screen, std::string *error)
+{
+    std::string reply;
+    if (!exchange(std::string("STREAM SOURCE ") + (whole_screen ? "screen" : "game"), &reply,
+                  1000) ||
+        reply.rfind("OK", 0) != 0)
+    {
+        if (error)
+        {
+            *error = reply.empty() ? "no reply" : reply;
+        }
+        return false;
+    }
+    return true;
+}
+
 std::string status_line()
 {
     std::string reply;
