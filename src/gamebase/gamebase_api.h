@@ -8,6 +8,7 @@
 #ifndef GAMEBASE_API_H
 #define GAMEBASE_API_H
 
+#include <cstdint>
 #include <string>
 
 namespace gamebase
@@ -18,6 +19,17 @@ namespace gamebase
 // closes `fd`. Returns false when the connection is not HTTP (a normal daemon
 // command).
 bool handle_http(int fd, const std::string &request_line);
+
+// The LAN remote: `GET /` serves the phone control page and `/api/*` answers
+// the same JSON the card uses. Unlike handle_http this does not depend on the
+// Game Base flag, because the remote is the firmware-independent way to start
+// Go Live. Only the web surface is exposed on this listener; the daemon's line
+// protocol stays on loopback.
+bool handle_web(int fd, const std::string &request_line);
+
+// The port the LAN remote listens on. Separate from 9191 so a LAN client can
+// never reach LINK, RELAY, PUMP or the stream commands.
+constexpr uint16_t kWebPort = 9192;
 
 } // namespace gamebase
 

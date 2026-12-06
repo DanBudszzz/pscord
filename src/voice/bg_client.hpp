@@ -40,6 +40,12 @@ bool join(const JoinInfo &info, bool muted, std::string *error);
 
 bool leave(std::string *error);
 bool set_muted(bool muted, std::string *error);
+bool set_deafened(bool deafened, std::string *error);
+
+// One queued phone-remote command from the daemon: "OK join <guild> <channel>",
+// "OK leave", "OK flags <mute> <deaf>", or "OK none". Empty when the daemon
+// cannot be reached, which is also when there is nothing to do.
+std::string remote_command();
 
 // Arm Go Live: the daemon publishes the running game to the call as soon as
 // one starts, and stops when the player leaves voice.

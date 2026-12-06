@@ -96,6 +96,6 @@ done
     -Wl,--end-group \
     "$build/libSceAudioIn.so" \
     -lSceAudioOut -lSceUserService -lSceSystemService -lSceNet -lSceSsl \
-    -lkernel_sys -pthread
+    -lSceNotification -lkernel_sys -pthread
 
 echo "bg-voice: $out"

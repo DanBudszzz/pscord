@@ -258,6 +258,9 @@ class Client
     void join_voice(const std::string &guild_id, const std::string &channel_id);
     void leave_voice();
     void set_voice_muted(bool muted);
+    void set_voice_deafened(bool deafened);
+    // One OP 4 carrying both self flags, so toggling one never clears the other.
+    void set_voice_flags(bool muted, bool deafened);
     // Arms Go Live: the daemon publishes the running game to the call until
     // this is called again or the player leaves voice.
     void toggle_stream();
@@ -301,6 +304,7 @@ class Client
     void voice_state(const void *state, const std::string &guild_id);
     void maybe_start_voice();
     void voice_watchdog();
+    void remote_watchdog();
     void check_invite();
     void offer_invite(bool skip_if_member);
     void remember_voice();
@@ -350,6 +354,8 @@ class Client
     std::chrono::steady_clock::time_point voice_wait_since_{}; // op 4 sent, engine not armed yet
     bool voice_wait_retried_ = false;
     bool voice_muted_ = false;
+    bool voice_deafened_ = false;
+    std::chrono::steady_clock::time_point remote_poll_at_{};
     bool stream_screen_ = false;
     int stream_preset_ = 0;
     bool presence_yielded_ = false;

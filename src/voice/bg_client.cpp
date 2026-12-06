@@ -493,6 +493,34 @@ bool set_muted(bool muted, std::string *error)
     return true;
 }
 
+bool set_deafened(bool deafened, std::string *error)
+{
+    std::string reply;
+    if (!exchange(std::string("DEAF ") + (deafened ? "1" : "0"), &reply, 1000) ||
+        reply.rfind("OK", 0) != 0)
+    {
+        if (error)
+        {
+            *error = reply.empty() ? "no reply" : reply;
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string remote_command()
+{
+    std::string reply;
+    // Short timeout: this runs inside the gateway loop, once every two seconds,
+    // and a daemon that is restarting must not stall voice state updates.
+    exchange("REMOTE", &reply, 300);
+    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r'))
+    {
+        reply.pop_back();
+    }
+    return reply;
+}
+
 bool set_stream_auto(bool on, std::string *error)
 {
     std::string reply;

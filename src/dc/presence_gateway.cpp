@@ -7,6 +7,7 @@
 #include "dc/net/websocket.hpp"
 #include "dc/presence.hpp"
 #include "dc/stream_policy.hpp"
+#include "voice/engine.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,10 +15,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -128,11 +133,391 @@ struct StreamState
     bool auto_start = false;
     int preset = 0;
     unsigned viewers = 0;
+    std::string gateway_error;
 };
 
 StreamState g_stream;
 std::mutex g_rejoin_mu;
 std::function<void(const VoiceRejoin &)> g_rejoin;
+
+// ---- Voice control --------------------------------------------------------
+//
+// One slot, not a queue: a second tap from the phone supersedes the first, and
+// a stale command applied minutes later would move the call somewhere the
+// player never meant to go. `g_voice_command_seq` lets the gateway thread take
+// each command exactly once.
+constexpr std::int64_t kVoiceCommandTtlMs = 10000;
+// The app polls REMOTE every few hundred milliseconds while it runs. If it has
+// not taken a join or leave after that long it is too old a build to have the
+// remote, and leaving the button dead is worse than moving the call here.
+constexpr std::int64_t kAppRelayGraceMs = 3500;
+std::mutex g_voice_command_mu;
+VoiceCommand g_voice_command;
+unsigned g_voice_command_seq = 0;
+std::int64_t g_voice_command_at_ms = 0;
+// A command older than the TTL is dead. It matters when the app is open with a
+// build that does not poll REMOTE: the daemon must not act on the tap minutes
+// later, the moment the app closes.
+std::atomic<VoiceOwner> g_voice_owner{VoiceOwner::nobody};
+std::atomic<bool> g_app_present{false};
+// app_running() regardless of the yield flag. Stopping a stream has to reach
+// the app even after it has handed voice over, or it would never take voice
+// back and the call would stay silent.
+std::atomic<bool> g_app_alive{false};
+std::mutex g_self_mu;
+VoiceSelf g_self_flags;
+
+// ---- Server and channel directory -----------------------------------------
+//
+// READY/GUILD_CREATE carry the channels and the voice states of every guild
+// for a user account, so the phone browser can reuse what presence already
+// receives. Only the gateway thread writes; the LAN HTTP threads read a copy.
+
+struct DirectoryState
+{
+    struct Channel
+    {
+        std::string id;
+        std::string name;
+        std::string parent;
+        int type = 2;
+        int position = 0;
+    };
+    struct Person
+    {
+        std::string name;
+        bool mute = false;
+        bool deaf = false;
+        bool streaming = false;
+    };
+    struct Guild
+    {
+        std::string id;
+        std::string name;
+        std::map<std::string, Channel> channels;
+        std::map<std::string, Person> people;                 // user id -> display
+        std::map<std::string, std::set<std::string>> members; // channel id -> user ids
+    };
+
+    std::mutex mu;
+    bool ready = false;
+    std::string self_id;
+    std::string self_name;
+    std::string current_guild;
+    std::string current_channel;
+    std::map<std::string, Guild> guilds;
+    // user id -> (guild id, channel id); avoids scanning every channel for the
+    // common case, a user moving between voice channels.
+    std::map<std::string, std::pair<std::string, std::string>> placement;
+};
+
+DirectoryState g_directory;
+std::atomic<std::int64_t> g_directory_until_ms{0};
+
+std::string member_name(const json &voice_state)
+{
+    if (voice_state.contains("member") && voice_state["member"].is_object())
+    {
+        const json &member = voice_state["member"];
+        if (member.contains("user") && member["user"].is_object())
+        {
+            const json &user = member["user"];
+            for (const char *key : {"global_name", "display_name", "username"})
+            {
+                if (user.contains(key) && user[key].is_string() &&
+                    !user[key].get<std::string>().empty())
+                {
+                    return user[key].get<std::string>();
+                }
+            }
+        }
+        if (member.contains("nick") && member["nick"].is_string())
+        {
+            return member["nick"].get<std::string>();
+        }
+    }
+    return {};
+}
+
+// Discord sends null for optional fields: a channel without a category has
+// "parent_id": null, and a DM voice state has "guild_id": null. nlohmann's
+// value() throws on a type mismatch, so read every field through these.
+std::string text_field(const json &object, const char *key)
+{
+    if (!object.is_object())
+    {
+        return {};
+    }
+    const auto it = object.find(key);
+    return it != object.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+int int_field(const json &object, const char *key)
+{
+    if (!object.is_object())
+    {
+        return 0;
+    }
+    const auto it = object.find(key);
+    return it != object.end() && it->is_number_integer() ? it->get<int>() : 0;
+}
+
+// A payload we mis-read must not terminate the gateway thread: the socket is
+// still healthy, and the next event repairs or replaces what was cached.
+template <typename Fn> void directory_update(const char *what, Fn &&body)
+{
+    try
+    {
+        std::lock_guard<std::mutex> hold(g_directory.mu);
+        body();
+    }
+    catch (const std::exception &e)
+    {
+        std::printf("[presence] %s update dropped: %s\n", what, e.what());
+    }
+}
+
+DirectoryState::Guild &directory_guild(const std::string &id)
+{
+    auto it = g_directory.guilds.try_emplace(id).first;
+    it->second.id = id;
+    return it->second;
+}
+
+// VOICE_STATE_UPDATE and GUILD_CREATE carry the same per-person fields. A
+// missing self_mute means the person is not in a call, not that they unmuted.
+void directory_take_person(DirectoryState::Guild &guild, const std::string &user_id,
+                           const json &state)
+{
+    DirectoryState::Person &person = guild.people[user_id];
+    if (person.name.empty())
+    {
+        person.name = member_name(state);
+        if (person.name.empty() && user_id == g_directory.self_id)
+        {
+            person.name = g_directory.self_name;
+        }
+    }
+    person.mute = state.value("self_mute", false) || state.value("mute", false);
+    person.deaf = state.value("self_deaf", false) || state.value("deaf", false);
+    person.streaming = state.value("self_stream", false);
+}
+
+void directory_take_guild(const json &guild)
+{
+    if (!guild.is_object())
+    {
+        return;
+    }
+    const std::string id = text_field(guild, "id");
+    if (id.empty())
+    {
+        return;
+    }
+    DirectoryState::Guild &out = directory_guild(id);
+    if (guild.contains("name") && guild["name"].is_string())
+    {
+        out.name = guild["name"].get<std::string>();
+    }
+    if (guild.contains("channels") && guild["channels"].is_array())
+    {
+        for (const json &channel : guild["channels"])
+        {
+            if (!channel.is_object())
+            {
+                continue;
+            }
+            const int type = int_field(channel, "type");
+            // 4 is a category: kept so a channel can carry its group name.
+            if (type != 2 && type != 4 && type != 13)
+            {
+                continue;
+            }
+            DirectoryState::Channel entry;
+            entry.id = text_field(channel, "id");
+            entry.name = text_field(channel, "name");
+            entry.parent = text_field(channel, "parent_id");
+            entry.type = type;
+            entry.position = int_field(channel, "position");
+            if (!entry.id.empty())
+            {
+                out.channels[entry.id] = std::move(entry);
+            }
+        }
+    }
+    if (guild.contains("voice_states") && guild["voice_states"].is_array())
+    {
+        // A full guild object is authoritative: rebuild this guild's occupants
+        // rather than layering them over a stale copy.
+        out.members.clear();
+        for (auto it = g_directory.placement.begin(); it != g_directory.placement.end();)
+        {
+            if (it->second.first == id)
+            {
+                it = g_directory.placement.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        for (const json &state : guild["voice_states"])
+        {
+            if (!state.is_object() || !state.contains("channel_id") ||
+                !state["channel_id"].is_string())
+            {
+                continue;
+            }
+            const std::string channel = state["channel_id"].get<std::string>();
+            const std::string user = text_field(state, "user_id");
+            if (channel.empty() || user.empty())
+            {
+                continue;
+            }
+            directory_take_person(out, user, state);
+            out.members[channel].insert(user);
+            g_directory.placement[user] = {id, channel};
+            if (user == g_directory.self_id)
+            {
+                g_directory.current_guild = id;
+                g_directory.current_channel = channel;
+            }
+        }
+    }
+    if (!out.name.empty() || !out.channels.empty())
+    {
+        g_directory.ready = true;
+    }
+}
+
+void directory_take_ready(const json &data)
+{
+    if (!data.is_object())
+    {
+        return;
+    }
+    if (data.contains("user") && data["user"].is_object())
+    {
+        g_directory.self_id = text_field(data["user"], "id");
+        for (const char *key : {"global_name", "display_name", "username"})
+        {
+            if (data["user"].contains(key) && data["user"][key].is_string() &&
+                !data["user"][key].get<std::string>().empty())
+            {
+                g_directory.self_name = data["user"][key].get<std::string>();
+                break;
+            }
+        }
+    }
+    if (data.contains("guilds") && data["guilds"].is_array())
+    {
+        // READY only carries unavailable stubs; GUILD_CREATE fills them in and
+        // marks the directory ready.
+        for (const json &guild : data["guilds"])
+        {
+            directory_take_guild(guild);
+        }
+    }
+}
+
+// CHANNEL_CREATE/CHANNEL_UPDATE deliver one channel, not a whole guild.
+void directory_take_channel(const json &channel)
+{
+    if (!channel.is_object())
+    {
+        return;
+    }
+    const std::string guild_id = text_field(channel, "guild_id");
+    const std::string id = text_field(channel, "id");
+    const int type = int_field(channel, "type");
+    if (guild_id.empty() || id.empty() || (type != 2 && type != 4 && type != 13))
+    {
+        return;
+    }
+    DirectoryState::Guild &guild = directory_guild(guild_id);
+    DirectoryState::Channel entry;
+    entry.id = id;
+    entry.name = text_field(channel, "name");
+    entry.parent = text_field(channel, "parent_id");
+    entry.type = type;
+    entry.position = int_field(channel, "position");
+    guild.channels[id] = std::move(entry);
+    g_directory.ready = true;
+}
+
+void directory_take_voice_state(const json &data)
+{
+    if (!data.is_object())
+    {
+        return;
+    }
+    const std::string guild_id = text_field(data, "guild_id");
+    const std::string user_id = text_field(data, "user_id");
+    if (guild_id.empty() || user_id.empty())
+    {
+        return;
+    }
+    DirectoryState::Guild &guild = directory_guild(guild_id);
+    // One voice state per account: drop the old placement before adding the new.
+    if (const auto where = g_directory.placement.find(user_id);
+        where != g_directory.placement.end())
+    {
+        if (const auto old = g_directory.guilds.find(where->second.first);
+            old != g_directory.guilds.end())
+        {
+            old->second.members[where->second.second].erase(user_id);
+        }
+        g_directory.placement.erase(where);
+    }
+    const bool joined = data.contains("channel_id") && data["channel_id"].is_string();
+    const std::string channel = joined ? data["channel_id"].get<std::string>() : std::string();
+    if (!channel.empty())
+    {
+        directory_take_person(guild, user_id, data);
+        guild.members[channel].insert(user_id);
+        g_directory.placement[user_id] = {guild_id, channel};
+    }
+    if (user_id == g_directory.self_id)
+    {
+        {
+            std::lock_guard<std::mutex> hold(g_self_mu);
+            g_self_flags.mute = data.value("self_mute", false);
+            g_self_flags.deaf = data.value("self_deaf", false);
+        }
+        if (channel.empty())
+        {
+            g_directory.current_channel.clear();
+            g_directory.current_guild.clear();
+        }
+        else
+        {
+            g_directory.current_guild = guild_id;
+            g_directory.current_channel = channel;
+        }
+    }
+}
+
+// True while someone has the LAN page open. Kept out of the cached struct on
+// purpose: it is only ever read by the gateway loop.
+bool directory_wanted()
+{
+    return now_ms() < g_directory_until_ms.load(std::memory_order_relaxed);
+}
+
+// A new gateway connection starts from scratch; the old voice states belong to
+// a socket Discord has already closed.
+void directory_reset()
+{
+    std::lock_guard<std::mutex> hold(g_directory.mu);
+    g_directory.ready = false;
+    g_directory.self_id.clear();
+    g_directory.self_name.clear();
+    g_directory.current_guild.clear();
+    g_directory.current_channel.clear();
+    g_directory.guilds.clear();
+    g_directory.placement.clear();
+}
+
 // The app sets this when it hands Go Live to the daemon. It is the difference
 // between "the app is in front and owns voice" and "the app is in front but has
 // stepped aside so the daemon can stream".
@@ -202,20 +587,26 @@ void send_stream_stop(net::WebSocket &ws, const std::string &key)
 // Discord scopes a voice state to the gateway connection that sent OP 4.
 // After the app closes, its voice state goes with it, so the daemon claims the
 // channel on its own session before asking to stream.
+void send_voice_state(net::WebSocket &ws, const std::string &guild, const std::string &channel,
+                      bool mute, bool deaf)
+{
+    const json frame = {{"op", 4},
+                        {"d",
+                         {{"guild_id", guild.empty() ? json(nullptr) : json(guild)},
+                          {"channel_id", channel.empty() ? json(nullptr) : json(channel)},
+                          {"self_mute", mute},
+                          {"self_deaf", deaf},
+                          {"self_video", false}}}};
+    ws.send_text(frame.dump());
+}
+
 void send_voice_join(net::WebSocket &ws, const std::string &guild, const std::string &channel)
 {
     if (channel.empty())
     {
         return;
     }
-    const json frame = {{"op", 4},
-                        {"d",
-                         {{"guild_id", guild.empty() ? json(nullptr) : json(guild)},
-                          {"channel_id", channel},
-                          {"self_mute", false},
-                          {"self_deaf", false},
-                          {"self_video", false}}}};
-    ws.send_text(frame.dump());
+    send_voice_state(ws, guild, channel, false, false);
     std::printf("[presence] OP 4 claiming voice chan=%s\n", channel.c_str());
 }
 
@@ -282,6 +673,7 @@ bool run_session(const std::function<std::string()> &token_fn,
         g_stream.viewers = 0;
         voice_claimed = false;
         voice_claim_sent = false;
+        directory_reset();
     };
 
     // A Go Live that is armed needs this session even while the app is in
@@ -290,6 +682,111 @@ bool run_session(const std::function<std::string()> &token_fn,
     // until it goes away, so the session stays quiet about both.
     VoiceRejoin pending_rejoin;
     bool have_pending_rejoin = false;
+
+    // A command from the phone runs here only when the daemon is the voice
+    // state's owner. With the app on screen the same command goes over the LINK
+    // socket instead: an OP 4 from this session would move the account but the
+    // app would never receive the new voice token, so its audio would go silent.
+    auto run_voice_command = [&](const VoiceCommand &command)
+    {
+        std::string guild;
+        std::string channel;
+        {
+            std::lock_guard<std::mutex> hold(g_directory.mu);
+            guild = g_directory.current_guild;
+            channel = g_directory.current_channel;
+        }
+        {
+            std::lock_guard<std::mutex> hold(g_stream.mu);
+            if (guild.empty())
+            {
+                guild = g_stream.guild_id;
+            }
+            if (channel.empty())
+            {
+                channel = g_stream.channel_id;
+            }
+        }
+        // A move or a leave invalidates a running stream: keeping it would
+        // send video to a call the player left. A stream start/stop is left to
+        // the stream check below, which owns that lifecycle.
+        const bool invalidates_stream =
+            command.kind == VoiceCommand::Kind::join || command.kind == VoiceCommand::Kind::leave;
+        if (invalidates_stream && (stream_created || stream_key.size()))
+        {
+            // The stream publishes to the channel the account is in. A move or
+            // a leave invalidates it; keeping it would send video to a call the
+            // player left.
+            send_stream_stop(ws, stream_key);
+            dc::stream::Session::instance().stop();
+            stream_created = false;
+            stream_asked = false;
+            stream_key.clear();
+        }
+        switch (command.kind)
+        {
+        case VoiceCommand::Kind::join:
+        {
+            if (command.channel_id.empty())
+            {
+                return;
+            }
+            const VoiceSelf flags = voice_self();
+            send_voice_state(ws, command.guild_id, command.channel_id, flags.mute, flags.deaf);
+            {
+                std::lock_guard<std::mutex> hold(g_stream.mu);
+                g_stream.guild_id = command.guild_id;
+                g_stream.channel_id = command.channel_id;
+            }
+            voice_claim_sent = true;
+            voice_claim_at = Clock::now();
+            std::printf("[presence] remote join guild=%s chan=%s\n", command.guild_id.c_str(),
+                        command.channel_id.c_str());
+            break;
+        }
+        case VoiceCommand::Kind::leave:
+        {
+            send_voice_state(ws, guild, std::string(), false, false);
+            dc::presence::request_stream(false);
+            dc::presence::set_stream_auto(false);
+            {
+                std::lock_guard<std::mutex> hold(g_stream.mu);
+                g_stream.voice_session.clear();
+                g_stream.want_start = false;
+                g_stream.auto_start = false;
+            }
+            voice::Engine::instance().stop();
+            voice_claimed = false;
+            voice_claim_sent = false;
+            std::printf("[presence] remote leave guild=%s\n", guild.c_str());
+            break;
+        }
+        case VoiceCommand::Kind::flags:
+        {
+            if (channel.empty())
+            {
+                return;
+            }
+            send_voice_state(ws, guild, channel, command.mute, command.deaf);
+            std::lock_guard<std::mutex> hold(g_self_mu);
+            g_self_flags.mute = command.mute;
+            g_self_flags.deaf = command.deaf;
+            break;
+        }
+        case VoiceCommand::Kind::stream:
+        {
+            // Only reached if the app took the command and then vanished before
+            // applying it. The daemon can still start or stop its own stream,
+            // but it cannot give voice back to an app that is gone.
+            request_stream(command.start);
+            if (!command.start)
+            {
+                set_stream_auto(false);
+            }
+            break;
+        }
+        }
+    };
 
     for (;;)
     {
@@ -300,8 +797,15 @@ bool run_session(const std::function<std::string()> &token_fn,
             // A yielded app is still running, but it has handed voice and
             // presence over: from this session's point of view it may as well
             // have closed.
-            app_here = app_running() && !g_presence_yielded.load(std::memory_order_relaxed);
+            const bool running = app_running();
+            app_here = running && !g_presence_yielded.load(std::memory_order_relaxed);
+            g_app_alive.store(running, std::memory_order_relaxed);
             next_app_check = now + std::chrono::seconds(2);
+            g_app_present.store(app_here, std::memory_order_relaxed);
+            g_voice_owner.store(voice_claimed ? VoiceOwner::daemon
+                                : app_here    ? VoiceOwner::app
+                                              : VoiceOwner::nobody,
+                                std::memory_order_relaxed);
             if (was_here && !app_here && have_pending_rejoin)
             {
                 // The app just left, taking its voice session with it: hand the
@@ -319,11 +823,34 @@ bool run_session(const std::function<std::string()> &token_fn,
                 have_pending_rejoin = false;
             }
         }
-        if ((app_here && !stream_wanted()) || token_fn() != token)
+        if ((app_here && !stream_wanted() && !directory_wanted()) || token_fn() != token)
         {
             std::printf("[presence] background session yields to the app\n");
             leave();
             return true;
+        }
+
+        // With no app the daemon is the only session that can answer OP 4, so
+        // the command stays queued until the app polls it or this takes it.
+        // With the app on screen it takes the command over the LINK socket; if
+        // it never does (a build without the remote) apply it here after the
+        // grace period instead of leaving the button dead.
+        if (ready)
+        {
+            VoiceCommand command;
+            if (!app_here)
+            {
+                if (take_daemon_voice(0, &command))
+                {
+                    run_voice_command(command);
+                }
+            }
+            else if (take_daemon_voice(kAppRelayGraceMs, &command) &&
+                     command.kind != VoiceCommand::Kind::stream)
+            {
+                std::printf("[presence] app did not take the tap; applying it here\n");
+                run_voice_command(command);
+            }
         }
 
         std::string frame;
@@ -379,7 +906,79 @@ bool run_session(const std::function<std::string()> &token_fn,
                         next_poll = Clock::now();
                         gateway_session = d.value("session_id", "");
                         self_id = d.contains("user") ? d["user"].value("id", "") : "";
+                        {
+                            directory_update("ready", [&] { directory_take_ready(d); });
+                        }
                         std::printf("[presence] gateway ready\n");
+                    }
+                    else if (type == "GUILD_CREATE")
+                    {
+                        directory_update("guild", [&] { directory_take_guild(d); });
+                    }
+                    else if (type == "GUILD_UPDATE")
+                    {
+                        directory_update("guild", [&] { directory_take_guild(d); });
+                    }
+                    else if (type == "GUILD_DELETE")
+                    {
+                        directory_update("guild delete",
+                                         [&]
+                                         {
+                                             const std::string guild_id = text_field(d, "id");
+                                             g_directory.guilds.erase(guild_id);
+                                             for (auto it = g_directory.placement.begin();
+                                                  it != g_directory.placement.end();)
+                                             {
+                                                 if (it->second.first == guild_id)
+                                                 {
+                                                     it = g_directory.placement.erase(it);
+                                                 }
+                                                 else
+                                                 {
+                                                     ++it;
+                                                 }
+                                             }
+                                             if (guild_id == g_directory.current_guild)
+                                             {
+                                                 g_directory.current_guild.clear();
+                                                 g_directory.current_channel.clear();
+                                             }
+                                         });
+                    }
+                    else if (type == "CHANNEL_CREATE" || type == "CHANNEL_UPDATE")
+                    {
+                        directory_update("channel", [&] { directory_take_channel(d); });
+                    }
+                    else if (type == "CHANNEL_DELETE")
+                    {
+                        directory_update("channel delete",
+                                         [&]
+                                         {
+                                             const std::string guild_id = text_field(d, "guild_id");
+                                             const std::string channel_id = text_field(d, "id");
+                                             const auto guild = g_directory.guilds.find(guild_id);
+                                             if (guild != g_directory.guilds.end())
+                                             {
+                                                 guild->second.channels.erase(channel_id);
+                                                 guild->second.members.erase(channel_id);
+                                             }
+                                             for (auto it = g_directory.placement.begin();
+                                                  it != g_directory.placement.end();)
+                                             {
+                                                 if (it->second.second == channel_id)
+                                                 {
+                                                     it = g_directory.placement.erase(it);
+                                                 }
+                                                 else
+                                                 {
+                                                     ++it;
+                                                 }
+                                             }
+                                             if (channel_id == g_directory.current_channel)
+                                             {
+                                                 g_directory.current_channel.clear();
+                                             }
+                                         });
                     }
                     else if (type == "STREAM_CREATE")
                     {
@@ -389,6 +988,10 @@ bool run_session(const std::function<std::string()> &token_fn,
                         stream_created = !stream_key.empty();
                         stream_failures = 0;
                         next_stream_retry = Clock::now();
+                        {
+                            std::lock_guard<std::mutex> hold(g_stream.mu);
+                            g_stream.gateway_error.clear();
+                        }
                         if (d.contains("viewer_ids") && d["viewer_ids"].is_array())
                         {
                             std::lock_guard<std::mutex> hold(g_stream.mu);
@@ -469,6 +1072,20 @@ bool run_session(const std::function<std::string()> &token_fn,
                         stream_created = false;
                         stream_asked = false;
                         stream_key.clear();
+                        // Discord refused this request, so the claim that
+                        // allowed it is gone too. Ask again with a fresh OP 4
+                        // before the next OP 18: retrying on the same claim is
+                        // what made Go Live fail every other attempt.
+                        voice_claimed = false;
+                        voice_claim_sent = false;
+                        voice_claim_at = Clock::now();
+                        {
+                            std::lock_guard<std::mutex> hold(g_stream.mu);
+                            g_stream.gateway_error =
+                                reason == "unauthorized"
+                                    ? "Discord refused the stream; joining voice again"
+                                    : "Stream rejected (" + reason + ")";
+                        }
                         ++stream_failures;
                         const int shift = std::min(stream_failures - 1, 4);
                         const int delay = std::min(kStreamRetryMinS << shift, kStreamRetryMaxS);
@@ -485,9 +1102,13 @@ bool run_session(const std::function<std::string()> &token_fn,
                                         stream_failures);
                         }
                     }
-                    else if (type == "VOICE_STATE_UPDATE" &&
-                             d.value("user_id", std::string()) == self_id)
+                    else if (type == "VOICE_STATE_UPDATE" && text_field(d, "user_id") != self_id)
                     {
+                        directory_update("voice", [&] { directory_take_voice_state(d); });
+                    }
+                    else if (type == "VOICE_STATE_UPDATE" && text_field(d, "user_id") == self_id)
+                    {
+                        directory_update("voice", [&] { directory_take_voice_state(d); });
                         if (!d.contains("channel_id") || d["channel_id"].is_null())
                         {
                             // The player left the channel (or moved): the stream
@@ -570,6 +1191,10 @@ bool run_session(const std::function<std::string()> &token_fn,
             // it accepts STREAM_CREATE. Claim it only when a stream is wanted.
             if (want && !channel.empty() && !voice_claimed && !voice_claim_sent)
             {
+                {
+                    std::lock_guard<std::mutex> hold(g_stream.mu);
+                    g_stream.gateway_error.clear();
+                }
                 send_voice_join(ws, guild, channel);
                 voice_claim_sent = true;
                 voice_claim_at = Clock::now();
@@ -592,6 +1217,10 @@ bool run_session(const std::function<std::string()> &token_fn,
                 stream_key.clear();
                 stream_failures = 0;
                 next_stream_retry = Clock::now();
+                {
+                    std::lock_guard<std::mutex> hold(g_stream.mu);
+                    g_stream.gateway_error.clear();
+                }
                 std::printf("[presence] Go Live stopped\n");
             }
             else if (want && voice_claimed && !stream_asked && !stream_created && !running &&
@@ -695,7 +1324,7 @@ bool run_session(const std::function<std::string()> &token_fn,
             // Nothing left to publish: no title, and nobody asked for Go Live.
             // Return so run() idles instead of holding a session that exists
             // only because whole-screen mode was armed for an empty console.
-            if (!game_valid && !stream_run_wanted(false))
+            if (!game_valid && !stream_run_wanted(false) && !directory_wanted())
             {
                 std::printf("[presence] background idle, nothing to publish\n");
                 leave();
@@ -719,7 +1348,7 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
         // stream. The session then stays quiet about presence (see the poll
         // below) so the card does not flicker between the two.
         const bool app_holds = app_running() && !g_presence_yielded.load(std::memory_order_relaxed);
-        if (app_holds && !stream_wanted())
+        if (app_holds && !stream_wanted() && !directory_wanted())
         {
             active_tid.clear();
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
@@ -739,7 +1368,7 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
         // A title is what presence reports, not what Go Live needs: whole-screen
         // mode streams the Home menu or an empty console. Without either there
         // is nothing to publish, so stay idle and keep polling.
-        if (!game.valid() && !stream_run_wanted(false))
+        if (!game.valid() && !stream_run_wanted(false) && !directory_wanted())
         {
             active_tid.clear();
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
@@ -854,6 +1483,142 @@ bool presence_yielded()
     return g_presence_yielded.load(std::memory_order_relaxed);
 }
 
+void request_voice(const VoiceCommand &command)
+{
+    std::lock_guard<std::mutex> hold(g_voice_command_mu);
+    g_voice_command = command;
+    g_voice_command_at_ms = now_ms();
+    ++g_voice_command_seq;
+}
+
+bool take_remote_voice(VoiceCommand *out)
+{
+    std::lock_guard<std::mutex> hold(g_voice_command_mu);
+    if (g_voice_command_seq == 0)
+    {
+        return false;
+    }
+    if (now_ms() - g_voice_command_at_ms > kVoiceCommandTtlMs)
+    {
+        g_voice_command_seq = 0;
+        return false;
+    }
+    if (out != nullptr)
+    {
+        *out = g_voice_command;
+    }
+    g_voice_command_seq = 0;
+    return true;
+}
+
+bool take_daemon_voice(std::int64_t older_than_ms, VoiceCommand *out)
+{
+    std::lock_guard<std::mutex> hold(g_voice_command_mu);
+    if (g_voice_command_seq == 0)
+    {
+        return false;
+    }
+    // A stream command belongs to the app even while it is yielded: only the
+    // app can take voice back when the player stops from the phone.
+    if (g_voice_command.kind == VoiceCommand::Kind::stream)
+    {
+        return false;
+    }
+    const std::int64_t age = now_ms() - g_voice_command_at_ms;
+    if (age < older_than_ms || age > kVoiceCommandTtlMs)
+    {
+        if (age > kVoiceCommandTtlMs)
+        {
+            g_voice_command_seq = 0;
+        }
+        return false;
+    }
+    if (out != nullptr)
+    {
+        *out = g_voice_command;
+    }
+    g_voice_command_seq = 0;
+    return true;
+}
+
+bool remote_command_pending()
+{
+    std::lock_guard<std::mutex> hold(g_voice_command_mu);
+    return g_voice_command_seq != 0 && now_ms() - g_voice_command_at_ms <= kVoiceCommandTtlMs;
+}
+
+bool request_stream_command(bool start)
+{
+    if (g_app_alive.load(std::memory_order_relaxed))
+    {
+        VoiceCommand command;
+        command.kind = VoiceCommand::Kind::stream;
+        command.start = start;
+        request_voice(command);
+        std::printf("[presence] remote go live %s handed to the app\n", start ? "start" : "stop");
+        return true;
+    }
+    request_stream(start);
+    if (!start)
+    {
+        set_stream_auto(false);
+    }
+    std::printf("[presence] remote go live %s by the daemon\n", start ? "start" : "stop");
+    return false;
+}
+
+VoiceOwner voice_owner()
+{
+    return g_voice_owner.load(std::memory_order_relaxed);
+}
+
+bool voice_app_owns_call()
+{
+    return g_app_present.load(std::memory_order_relaxed);
+}
+
+VoiceSelf voice_self()
+{
+    std::lock_guard<std::mutex> hold(g_self_mu);
+    return g_self_flags;
+}
+
+void set_user_gain(const std::string &user_id, float gain)
+{
+    voice::Engine::instance().set_user_gain(user_id, gain);
+}
+
+float user_gain(const std::string &user_id)
+{
+    return voice::Engine::instance().user_gain(user_id);
+}
+
+void set_master_gain(float gain)
+{
+    voice::Engine::instance().set_master_gain(gain);
+}
+
+float master_gain()
+{
+    return voice::Engine::instance().master_gain();
+}
+
+void set_self_flags(bool mute, bool deaf)
+{
+    voice::Engine::instance().set_muted(mute);
+    voice::Engine::instance().set_deafened(deaf);
+    {
+        std::lock_guard<std::mutex> hold(g_self_mu);
+        g_self_flags.mute = mute;
+        g_self_flags.deaf = deaf;
+    }
+    VoiceCommand command;
+    command.kind = VoiceCommand::Kind::flags;
+    command.mute = mute;
+    command.deaf = deaf;
+    request_voice(command);
+}
+
 StreamSummary stream_summary()
 {
     StreamSummary out;
@@ -871,8 +1636,112 @@ StreamSummary stream_summary()
         out.in_call = !g_stream.voice_session.empty() && !g_stream.channel_id.empty();
         out.preset = g_stream.preset;
         out.whole_screen = g_stream.options.source == dc::stream::Source::screen;
+        out.gateway_error = g_stream.gateway_error;
     }
     return out;
+}
+
+DirectorySnapshot directory_snapshot()
+{
+    DirectorySnapshot out;
+    std::lock_guard<std::mutex> hold(g_directory.mu);
+    out.ready = g_directory.ready;
+    out.current_guild = g_directory.current_guild;
+    out.current_channel = g_directory.current_channel;
+    for (const auto &[id, guild] : g_directory.guilds)
+    {
+        if (guild.name.empty())
+        {
+            continue; // an unavailable READY stub, until GUILD_CREATE names it
+        }
+        DirectoryGuild view;
+        view.id = id;
+        view.name = guild.name;
+        std::map<std::string, std::pair<std::string, int>> categories;
+        for (const auto &[channel_id, channel] : guild.channels)
+        {
+            if (channel.type == 4)
+            {
+                categories[channel_id] = {channel.name, channel.position};
+            }
+        }
+        for (const auto &[channel_id, channel] : guild.channels)
+        {
+            if (channel.type != 2 && channel.type != 13)
+            {
+                continue;
+            }
+            DirectoryChannel entry;
+            entry.id = channel_id;
+            entry.name = channel.name.empty() ? channel_id : channel.name;
+            entry.type = channel.type;
+            const auto category = categories.find(channel.parent);
+            if (category != categories.end())
+            {
+                entry.category = category->second.first;
+                entry.position = category->second.second * 1000 + channel.position;
+            }
+            else
+            {
+                entry.position = channel.position;
+            }
+            const auto occupants = guild.members.find(channel_id);
+            if (occupants != guild.members.end())
+            {
+                for (const std::string &user_id : occupants->second)
+                {
+                    DirectoryPerson person;
+                    person.id = user_id;
+                    person.self = user_id == g_directory.self_id;
+                    const auto info = guild.people.find(user_id);
+                    if (info != guild.people.end())
+                    {
+                        person.name = info->second.name;
+                        person.mute = info->second.mute;
+                        person.deaf = info->second.deaf;
+                        person.streaming = info->second.streaming;
+                    }
+                    if (person.name.empty())
+                    {
+                        person.name = person.self ? g_directory.self_name : user_id;
+                    }
+                    if (person.name.empty())
+                    {
+                        person.name = user_id;
+                    }
+                    entry.people.push_back(std::move(person));
+                }
+            }
+            std::sort(entry.people.begin(), entry.people.end(),
+                      [](const DirectoryPerson &a, const DirectoryPerson &b)
+                      {
+                          if (a.self != b.self)
+                          {
+                              return a.self; // you are always first in your call
+                          }
+                          return a.name < b.name;
+                      });
+            view.channels.push_back(std::move(entry));
+        }
+        std::sort(view.channels.begin(), view.channels.end(),
+                  [](const DirectoryChannel &a, const DirectoryChannel &b)
+                  {
+                      if (a.position != b.position)
+                      {
+                          return a.position < b.position;
+                      }
+                      return a.name < b.name;
+                  });
+        out.guilds.push_back(std::move(view));
+    }
+    std::sort(out.guilds.begin(), out.guilds.end(),
+              [](const DirectoryGuild &a, const DirectoryGuild &b) { return a.name < b.name; });
+    return out;
+}
+
+void note_directory_view()
+{
+    g_directory_until_ms.store(now_ms() + 45 * 1000, std::memory_order_relaxed);
 }
 
 } // namespace dc::presence

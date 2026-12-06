@@ -16,6 +16,7 @@
 #include "gamebase/gamebase_api.h"
 #include "gamebase/kmem_lock.h"
 #include "platform/ps5/audio_out.hpp"
+#include "platform/ps5/notify_toast.hpp"
 #include "stream/stream_session.hpp"
 #include "voice/autostart.hpp"
 
@@ -36,9 +37,11 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -48,6 +51,10 @@
 extern "C" {
 int sceNetInit(void);
 int sceNetPoolCreate(const char* name, int size, int flags);
+int sceNotificationSend(int userId, bool isLogged, const char* payload);
+// libkernel, but not declared by the payload SDK headers. ftpsrv names itself
+// with it; without a name every ELF payload shows up as "payload.elf".
+int sceKernelSetProcessName(const char* name);
 }
 
 namespace {
@@ -72,6 +79,63 @@ bool g_fallback_logged = false;
 int g_pump_hangover = 0;
 
 void log_line(const char* fmt, ...);
+
+// A toast is the only feedback while a game owns the screen and PSCord is not
+// visible. The schema lives in a pure header so it is host-tested.
+constexpr int kSystemUserId = 0xFE;
+std::atomic<unsigned> g_toast_seq{0};
+
+void toast(const char* message, const std::string& detail) {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    ::gmtime_r(&now, &utc);
+    char stamp[32] = {};
+    std::strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%S.000Z", &utc);
+    const unsigned id = unsigned(now) * 4u + (g_toast_seq.fetch_add(1) & 3u);
+    const std::string payload = hui::ps5::toast_payload(message, detail, stamp, id);
+    if (payload.empty()) {
+        return;
+    }
+    const int rc = sceNotificationSend(kSystemUserId, true, payload.c_str());
+    if (rc < 0) {
+        log_line("notification failed rc=0x%08x", unsigned(rc));
+    }
+}
+
+// Go Live changes state on its own thread (the gateway, a start timeout, a
+// rejected STREAM_CREATE). Watching the public summary keeps the toasts here
+// instead of sprinkling notification calls through the stream code.
+void stream_watch() {
+    auto last = dc::presence::stream_summary().phase;
+    std::time_t last_failure = 0;
+    for (;;) {
+        if (g_quit.load()) {
+            return;
+        }
+        ::usleep(1000 * 1000);
+        const auto now = dc::presence::stream_summary();
+        if (now.phase == last) {
+            continue;
+        }
+        if (now.phase == dc::stream::Phase::live && last != dc::stream::Phase::paused) {
+            toast("PSCord", "You are live on Discord");
+        } else if (now.phase == dc::stream::Phase::connecting &&
+                   last == dc::stream::Phase::idle) {
+            // Whatever asked for the stream (phone, card, app, auto-arm), this
+            // is the only confirmation that the request arrived.
+            toast("PSCord", "Going live on Discord…");
+        } else if (now.phase == dc::stream::Phase::idle &&
+                   (last == dc::stream::Phase::live || last == dc::stream::Phase::paused)) {
+            toast("PSCord", "Go Live ended");
+        } else if (now.phase == dc::stream::Phase::failed &&
+                   std::time(nullptr) - last_failure > 10) {
+            last_failure = std::time(nullptr);
+            toast("PSCord Go Live failed",
+                  now.error.empty() ? std::string("Could not start the stream") : now.error);
+        }
+        last = now.phase;
+    }
+}
 
 // Background presence. The app hands its user token over AUTH so this process
 // can report the running game after the console has closed the app; the copy
@@ -325,13 +389,16 @@ void init_net() {
     log_line("sceNetPool = %d", sceNetPoolCreate("bg-voice", 256 * 1024, 0));
 }
 
-pid_t logged_pid() {
+pid_t logged_pid(std::int64_t* start_time = nullptr) {
     FILE* file = std::fopen(kLogPath, "r");
     if (!file) {
         return -1;
     }
     char line[256] = {};
     pid_t pid = -1;
+    if (start_time != nullptr) {
+        *start_time = 0;
+    }
     while (std::fgets(line, sizeof(line), file)) {
         if (std::strncmp(line, "bg-voice ", 9) != 0) {
             continue;
@@ -339,12 +406,24 @@ pid_t logged_pid() {
         if (const char* mark = std::strstr(line, "pid=")) {
             pid = std::atoi(mark + 4);
         }
+        if (start_time != nullptr) {
+            const char* mark = std::strstr(line, "start=");
+            *start_time = mark ? std::strtoll(mark + 6, nullptr, 10) : 0;
+        }
     }
     std::fclose(file);
     return pid;
 }
 
-bool comm_of(pid_t pid, char* out, size_t out_len) {
+// The start time turns a pid in the log into an identity: a pid can be reused
+// by an unrelated payload after a crash, and that payload must not be killed.
+struct ProcInfo {
+    pid_t pid = -1;
+    std::int64_t start = 0; // ki_start.tv_sec
+    char comm[32] = {};
+};
+
+bool proc_info(pid_t pid, ProcInfo& out) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t size = 0;
     if (sysctl(mib, 4, nullptr, &size, nullptr, 0)) {
@@ -358,11 +437,38 @@ bool comm_of(pid_t pid, char* out, size_t out_len) {
         auto* ki = reinterpret_cast<struct kinfo_proc*>(p);
         p += ki->ki_structsize ? ki->ki_structsize : sizeof(*ki);
         if (ki->ki_pid == pid) {
-            std::snprintf(out, out_len, "%s", ki->ki_comm);
+            out.pid = pid;
+            out.start = static_cast<std::int64_t>(ki->ki_start.tv_sec);
+            std::snprintf(out.comm, sizeof(out.comm), "%s", ki->ki_comm);
             return true;
         }
     }
     return false;
+}
+
+// "payload.elf" is the name the loader gives an unnamed ELF. Several unrelated
+// payloads share it, so it is only trusted for the pid this daemon logged
+// itself, together with that pid's start time.
+bool is_ours(const char* comm) {
+    return std::strcmp(comm, "pscord") == 0 || std::strcmp(comm, "bg-voice") == 0 ||
+           std::strcmp(comm, "payload.elf") == 0;
+}
+
+// True when another process already listens on the daemon port. Probing before
+// touching the log's pid means a stale pid cannot get an unrelated process
+// killed: only a process that actually holds 9191 is a previous instance.
+bool port_busy() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kPort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool busy = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0;
+    ::close(fd);
+    return busy;
 }
 
 void escalate() {
@@ -415,6 +521,62 @@ std::vector<std::string> split(const std::string& line) {
         out.push_back(word);
     }
     return out;
+}
+
+std::string lan_address() {
+    // A connected UDP socket names the interface the console would use for the
+    // internet, which is the address a phone on the same Wi-Fi can reach.
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return {};
+    }
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(53);
+    ::inet_pton(AF_INET, "9.9.9.9", &to.sin_addr);
+    sockaddr_in me{};
+    socklen_t len = sizeof(me);
+    std::string ip;
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0 &&
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&me), &len) == 0) {
+        char text[INET_ADDRSTRLEN] = {};
+        const auto* b = reinterpret_cast<const unsigned char*>(&me.sin_addr);
+        std::snprintf(text, sizeof(text), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        ip = text;
+    }
+    ::close(fd);
+    return ip == "0.0.0.0" ? std::string() : ip;
+}
+
+void web_accept_loop(int server) {
+    for (;;) {
+        const int fd = ::accept(server, nullptr, nullptr);
+        if (fd < 0) {
+            if (g_quit.load()) {
+                return;
+            }
+            continue;
+        }
+        // One thread per request: a phone that keeps the page open must not
+        // stall the console's next poll, and the work is a few kilobytes.
+        std::thread([fd] {
+            std::string request;
+            char chunk[2048];
+            timeval tv{};
+            tv.tv_sec = 5;
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            while (request.find('\n') == std::string::npos && request.size() < 8000) {
+                const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+                if (n <= 0) {
+                    break;
+                }
+                request.append(chunk, size_t(n));
+            }
+            if (!gamebase::handle_web(fd, request)) {
+                ::close(fd);
+            }
+        }).detach();
+    }
 }
 
 std::string handle(const std::string& line) {
@@ -539,6 +701,10 @@ std::string handle(const std::string& line) {
         voice::Engine::instance().set_muted(parts[1] == "1");
         return "OK";
     }
+    if (parts[0] == "DEAF" && parts.size() == 2) {
+        voice::Engine::instance().set_deafened(parts[1] == "1");
+        return "OK";
+    }
     if (parts[0] == "STREAM" && parts.size() >= 2) {
         if (parts[1] == "START") {
             dc::stream::Options options;
@@ -612,6 +778,27 @@ std::string handle(const std::string& line) {
         log_line("join endpoint=%s channel=%s", info.endpoint.c_str(), info.channel_id.c_str());
         return "OK";
     }
+    if (parts[0] == "REMOTE") {
+        // The app polls this while it runs. Only the app's gateway session may
+        // move or mute a call it created, so one command at a time crosses the
+        // LINK socket rather than the daemon sending its own OP 4.
+        dc::presence::VoiceCommand command;
+        if (!dc::presence::take_remote_voice(&command)) {
+            return "OK none";
+        }
+        switch (command.kind) {
+        case dc::presence::VoiceCommand::Kind::join:
+            return "OK join " + command.guild_id + " " + command.channel_id;
+        case dc::presence::VoiceCommand::Kind::leave:
+            return "OK leave";
+        case dc::presence::VoiceCommand::Kind::flags:
+            return std::string("OK flags ") + (command.mute ? "1" : "0") + " " +
+                   (command.deaf ? "1" : "0");
+        case dc::presence::VoiceCommand::Kind::stream:
+            return std::string("OK stream ") + (command.start ? "start" : "stop");
+        }
+        return "OK none";
+    }
     return "ERR unknown";
 }
 
@@ -642,11 +829,19 @@ void kill_stragglers(const char* prefix) {
 
 int main() {
     ::mkdir("/data/ps5discord", 0777);
+    // Name this process before any tool looks it up. pldmgr and the frame-gen
+    // payload both otherwise appear as "payload.elf", and anything that kills
+    // that name would take the wrong process down.
+    const int name_rc = sceKernelSetProcessName("pscord");
     // The SDK's kernel read/write primitives share one unlocked pipe. Take the
     // process-wide lock before the stream, pump and Game Base threads exist.
     kmem_lock_enable();
     ::signal(SIGPIPE, SIG_IGN); // the relay peer can vanish mid-send
-    const pid_t previous = logged_pid();
+    std::int64_t previous_start = 0;
+    const pid_t previous = logged_pid(&previous_start);
+    const pid_t me = ::getpid();
+    ProcInfo self;
+    proc_info(me, self);
     g_log = std::fopen(kLogPath, "a");
     if (!g_log) {
         return 1;
@@ -656,21 +851,26 @@ int main() {
     ::dup2(fileno(g_log), STDERR_FILENO);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     log_line("---");
-    log_line("bg-voice %s pid=%d", kVersion, ::getpid());
+    log_line("bg-voice %s pid=%d start=%lld name=%d", kVersion, me,
+             static_cast<long long>(self.start), name_rc);
     escalate();
     // Opt-in boot autostart: keeps the pldmgr copy current and registered.
     // Does nothing unless /data/ps5discord/autostart.on exists.
     autostart::sync();
     // Old party pumps hold ptrace on PartyDaemon and make the next attach fail.
     kill_stragglers("party-audio");
-    if (previous > 1 && previous != ::getpid()) {
-        char comm[32] = {};
-        const bool known = comm_of(previous, comm, sizeof(comm));
-        if (known && std::strncmp(comm, "Sce", 3) != 0) {
-            log_line("stopping previous %d (%s) = %d", previous, comm, ::kill(previous, SIGKILL));
+    if (port_busy() && previous > 1 && previous != me) {
+        // Only a process holding our port is a previous instance. Checking the
+        // port first, and the start time second, keeps a stale pid from
+        // killing an unrelated payload.elf that reused the number.
+        ProcInfo old;
+        if (proc_info(previous, old) && is_ours(old.comm) &&
+            (previous_start == 0 || old.start == previous_start)) {
+            log_line("stopping previous %d (%s) = %d", old.pid, old.comm,
+                     ::kill(old.pid, SIGKILL));
             ::usleep(300 * 1000);
         } else {
-            log_line("previous %d not replaced (comm=%s)", previous, known ? comm : "?");
+            log_line("port %d is busy; leaving process %d alone", kPort, previous);
         }
     }
     init_net();
@@ -750,29 +950,38 @@ int main() {
     addr.sin_port = htons(kPort);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (::bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        // The pid in the log can be stale. The listener is another payload.elf.
-        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
-        size_t size = 0;
-        if (sysctl(mib, 4, nullptr, &size, nullptr, 0) == 0) {
-            std::vector<char> buf(size);
-            if (sysctl(mib, 4, buf.data(), &size, nullptr, 0) == 0) {
-                for (char* p = buf.data(); p < buf.data() + size;) {
-                    auto* ki = reinterpret_cast<struct kinfo_proc*>(p);
-                    p += ki->ki_structsize ? ki->ki_structsize : sizeof(*ki);
-                    if (ki->ki_pid > 1 && ki->ki_pid != ::getpid() && !std::strcmp(ki->ki_comm, "payload.elf")) {
-                        log_line("stopping payload %d = %d", ki->ki_pid, ::kill(ki->ki_pid, SIGKILL));
-                    }
-                }
-            }
-        }
-        ::usleep(300 * 1000);
-        if (::bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            log_line("port %d already taken; another daemon is running", kPort);
-            return 0;
-        }
+        // Never kill by name here: several payloads are also called payload.elf.
+        // The replacement above already stopped the instance that logged this
+        // pid; anything else holding 9191 is not ours to take down.
+        log_line("port %d already taken; another daemon is running", kPort);
+        return 0;
     }
     ::listen(server, 4);
     log_line("listening on 127.0.0.1:%d", kPort);
+
+    // The phone remote. A separate listener, so the LAN never reaches LINK,
+    // RELAY, PUMP or the stream commands on 9191; it serves the page and the
+    // same /api/* JSON the card uses.
+    const int web = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (web >= 0) {
+        int one = 1;
+        ::setsockopt(web, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in web_addr{};
+        web_addr.sin_family = AF_INET;
+        web_addr.sin_port = htons(gamebase::kWebPort);
+        web_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (::bind(web, reinterpret_cast<sockaddr*>(&web_addr), sizeof(web_addr)) == 0 &&
+            ::listen(web, 4) == 0) {
+            const std::string ip = lan_address();
+            log_line("remote on http://%s:%d", ip.empty() ? "<ps5-ip>" : ip.c_str(),
+                     int(gamebase::kWebPort));
+            std::thread(web_accept_loop, web).detach();
+        } else {
+            log_line("remote port %d unavailable", int(gamebase::kWebPort));
+            ::close(web);
+        }
+    }
+    std::thread(stream_watch).detach();
 
     for (;;) {
         const int fd = ::accept(server, nullptr, nullptr);

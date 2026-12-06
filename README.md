@@ -21,6 +21,7 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 - **Write messages** with an on-screen keyboard (Square).
 - **Voice channels**: join a call, hear everyone and talk with a headset mic. Call screen with a tile per person and speaking and muted marks, R2 to mute, Triangle to leave. Discord's end-to-end encrypted (DAVE) calls are supported.
 - **Rich Presence**: while signed in, your Discord profile shows the PS5 game the console is running as "Playing on PlayStation 5", with an optional game icon. A background daemon keeps reporting after the console closes PSCord to start a game. See [docs/PRESENCE.md](docs/PRESENCE.md) and [docs/BACKGROUND.md](docs/BACKGROUND.md).
+- **Go Live from your phone**: the background daemon serves a small control page on the LAN (`http://<PS5-IP>:9192/`) to start and stop your stream, move between voice channels, leave the call and mix it, on every firmware and while a game is running. See [docs/REMOTE.md](docs/REMOTE.md).
 - **Sign in from your phone**: scan the QR code with the Discord mobile app. The token stays on the console.
 - **Built-in unblock**: works around DNS and SNI-based Discord blocking inside the app (split TLS handshake, unfiltered DNS). No proxy and no system changes on the console.
 - **Self-updating**: on launch it checks for a new version, verifies the download with SHA-256 and restarts into the new version.
@@ -37,7 +38,7 @@ Checklist of work still ahead. PRs that move any of these forward are welcome.
 
 ### Game streaming
 - [ ] Watch Discord Go Live / Activity streams (video decode + overlay)
-- [ ] Share the PS5 screen to Discord Go Live (capture → encode → gateway)
+- [x] Share the PS5 screen to Discord Go Live (capture → encode → gateway)
 
 ### Security
 - [ ] Protect the on-console session token (encrypt `session.txt` or equivalent)

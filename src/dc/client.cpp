@@ -925,7 +925,7 @@ void Client::rejoin_voice()
                 voice_channel_.c_str());
     gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ + "\",\"channel_id\":\"" +
                  voice_channel_ + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                 ",\"self_deaf\":false}}");
+                 ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
     const std::string guild = voice_guild_;
     const std::string channel = voice_channel_;
     update(
@@ -1092,7 +1092,7 @@ void Client::join_voice(const std::string &guild_id, const std::string &channel_
             voice_wait_retried_ = false;
             gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + guild_id + "\",\"channel_id\":\"" +
                          channel_id + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                         ",\"self_deaf\":false}}");
+                         ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
             update(
                 [&](Snapshot &s)
                 {
@@ -1132,20 +1132,34 @@ void Client::leave_voice()
 
 void Client::set_voice_muted(bool muted)
 {
+    set_voice_flags(muted, voice_deafened_);
+}
+
+void Client::set_voice_deafened(bool deafened)
+{
+    set_voice_flags(voice_muted_, deafened);
+}
+
+void Client::set_voice_flags(bool muted, bool deafened)
+{
     post(
-        [this, muted]
+        [this, muted, deafened]
         {
             voice_muted_ = muted;
+            voice_deafened_ = deafened;
             voice::Engine::instance().set_muted(muted);
+            voice::Engine::instance().set_deafened(deafened);
             if (voice::bg::available())
             {
                 voice::bg::set_muted(muted, nullptr);
+                voice::bg::set_deafened(deafened, nullptr);
             }
             if (!voice_channel_.empty())
             {
                 gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ +
-                             "\",\"channel_id\":\"" + voice_channel_ + "\",\"self_mute\":" +
-                             (muted ? "true" : "false") + ",\"self_deaf\":false}}");
+                             "\",\"channel_id\":\"" + voice_channel_ +
+                             "\",\"self_mute\":" + (muted ? "true" : "false") +
+                             ",\"self_deaf\":" + (deafened ? "true" : "false") + "}}");
             }
             update([&](Snapshot &s) { s.voice_muted = muted; });
         });
@@ -1407,7 +1421,7 @@ void Client::voice_watchdog()
         voice_endpoint_.clear();
         gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ + "\",\"channel_id\":\"" +
                      voice_channel_ + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                     ",\"self_deaf\":false}}");
+                     ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
     }
     else if (voice_wait_retried_ && waited >= 20)
     {
@@ -1429,6 +1443,86 @@ void Client::voice_watchdog()
                 s.voice_channel_id.clear();
             });
         notify(i18n::T("Discord's voice server did not answer; rejoin the channel"));
+    }
+}
+
+void Client::remote_watchdog()
+{
+    // The daemon serves the phone page; while this app owns the voice state it
+    // forwards join/leave/flags here rather than sending its own OP 4, which
+    // would move the account out from under this connection. A few hundred
+    // milliseconds keeps a tap feeling like a tap; the poll is one line on the
+    // console's own loopback socket.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < remote_poll_at_)
+    {
+        return;
+    }
+    remote_poll_at_ = now + std::chrono::milliseconds(400);
+    const std::string line = voice::bg::remote_command();
+    if (line.rfind("OK ", 0) != 0)
+    {
+        return;
+    }
+    std::string rest = line.substr(3);
+    const auto gap = rest.find(' ');
+    const std::string verb = rest.substr(0, gap);
+    rest = gap == std::string::npos ? std::string() : rest.substr(gap + 1);
+    if (verb == "stream")
+    {
+        // Go Live from the phone. Starting hands voice to the daemon so its
+        // gateway can create the stream, exactly like the app's own button.
+        // Stopping is the one command that still has to run here after that
+        // handover: only the app can take the call back and rejoin voice.
+        const bool start = rest == "start";
+        if (start)
+        {
+            presence_yielded_ = true;
+            voice::bg::set_presence_yield(true, nullptr);
+            voice::bg::set_stream_auto(true, nullptr);
+        }
+        else
+        {
+            voice::bg::set_stream_auto(false, nullptr);
+            voice::bg::set_presence_yield(false, nullptr);
+            presence_yielded_ = false;
+            rejoin_voice();
+        }
+        std::printf("[remote] stream %s\n", start ? "start" : "stop");
+        return;
+    }
+    if (presence_yielded_)
+    {
+        // Go Live handed voice to the daemon; it applies join/leave itself.
+        return;
+    }
+    if (verb == "join")
+    {
+        const auto split = rest.find(' ');
+        const std::string guild = rest.substr(0, split);
+        const std::string channel =
+            split == std::string::npos ? std::string() : rest.substr(split + 1);
+        if (!guild.empty() && !channel.empty())
+        {
+            std::printf("[remote] join guild=%s channel=%s\n", guild.c_str(), channel.c_str());
+            join_voice(guild, channel);
+        }
+    }
+    else if (verb == "leave")
+    {
+        std::printf("[remote] leave\n");
+        leave_voice();
+    }
+    else if (verb == "flags")
+    {
+        const auto split = rest.find(' ');
+        if (split == std::string::npos)
+        {
+            return;
+        }
+        const bool mute = rest.substr(0, split) == "1";
+        const bool deaf = rest.substr(split + 1) == "1";
+        set_voice_flags(mute, deaf);
     }
 }
 
@@ -1756,6 +1850,7 @@ void Client::run_gateway()
     {
         process_commands();
         voice_watchdog();
+        remote_watchdog();
         if (logout_requested_)
         {
             ws.close();

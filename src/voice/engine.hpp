@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -43,6 +44,8 @@ struct Status
     bool mic = false;               // the microphone is open
     std::string mic_error;          // why it is not
     bool muted = false;
+    bool deafened = false; // the call is not being played
+    float master = 1.0f;   // the call's overall level
     // Go Live, when the background daemon owns the call.
     bool stream = false;       // the game is being published now
     bool stream_armed = false; // publishes by itself once a game runs
@@ -60,6 +63,17 @@ class Engine
     void stop();
     // Stops sending the microphone without leaving the call.
     void set_muted(bool muted);
+    // Stops playing the call without touching what each person's own level is,
+    // so undeafening restores the mix exactly as the player left it.
+    void set_deafened(bool deafened);
+    // Local mix levels, kept by user id rather than by SSRC: Discord hands out
+    // a new SSRC (and a new decoder) whenever the person reconnects. 1.0 is
+    // unity; 0 is silent, which is how the remote's per-person mute works
+    // without telling Discord anything.
+    void set_user_gain(const std::string &user_id, float gain);
+    void set_master_gain(float gain);
+    float user_gain(const std::string &user_id) const;
+    float master_gain() const;
     Status status() const;
 
     struct Impl;

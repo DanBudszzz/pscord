@@ -59,6 +59,9 @@ PLDMGR = "/data/pldmgr"
 CONFIG = join(PLDMGR, "pldmgr_config.txt")
 AUTOLOAD = join(PLDMGR, "autoload.txt")
 PAYLOAD = join(PLDMGR, "bg-voice.elf")
+# The daemon republishes the installed app copy over PAYLOAD at every start
+# while autostart is on, so both copies have to carry the same build.
+INSTALLED = "/data/homebrew/PPSA99190/payload/bg-voice.elf"
 ENTRY = PAYLOAD
 DATA = "/data/ps5discord"
 FLAG = join(DATA, "autostart.on")
@@ -294,12 +297,16 @@ def enable(ftp):
         backup(ftp, AUTOLOAD)
 
     local = LOCAL_ELF.read_bytes()
-    remote = read_remote(ftp, PAYLOAD)
-    if remote != local:
-        write_remote(ftp, PAYLOAD, local)
-        print(f"payload: uploaded {LOCAL_ELF} to {PAYLOAD}")
-    else:
-        print("payload: already current")
+    targets = [PAYLOAD]
+    if is_directory(ftp, dirname(INSTALLED)):
+        targets.append(INSTALLED)
+    for path in targets:
+        remote = read_remote(ftp, path)
+        if remote != local:
+            write_remote(ftp, path, local)
+            print(f"payload: uploaded {LOCAL_ELF} to {path}")
+        else:
+            print(f"payload: {path} already current")
 
     new_autoload = add_entry(autoload or "", ENTRY)
     if new_autoload != (autoload or ""):

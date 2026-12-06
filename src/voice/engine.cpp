@@ -113,9 +113,21 @@ struct Engine::Impl
     hui::audio::StreamRing *ring = nullptr;
     std::atomic<bool> stop{false};
     std::atomic<bool> muted{false};
+    std::atomic<bool> deafened{false};
+    std::atomic<float> master{1.0f};
+    // Guarded by lock. Settings, not call state: they survive a rejoin so a
+    // person the player turned down stays down when the media socket restarts.
+    std::map<std::string, float> gains;
     pthread_t thread{};
     bool running = false;
     JoinInfo info;
+
+    float gain_of(const std::string &user_id)
+    {
+        std::lock_guard<std::mutex> hold(lock);
+        const auto it = gains.find(user_id);
+        return it == gains.end() ? 1.0f : it->second;
+    }
 
     void set(Phase phase, const std::string &text, bool e2ee = false)
     {
@@ -877,6 +889,10 @@ class Connection
         {
             return;
         }
+        // The remote's levels are read once per pass: a slider drag should
+        // change the mix on the next buffer, not mid-buffer.
+        const float master = owner_.master.load(std::memory_order_relaxed);
+        const bool deafened = owner_.deafened.load(std::memory_order_relaxed);
         while (ring->available() < kTargetBuffered)
         {
             std::array<float, kFrame * 2> out{};
@@ -884,10 +900,21 @@ class Connection
             for (auto &[ssrc, source] : sources_)
             {
                 const size_t take = std::min(out.size(), source.samples.size());
-                for (size_t i = 0; i < take; ++i)
+                if (take > 0 && !deafened)
                 {
-                    out[i] += source.samples[i];
+                    float gain = master;
+                    const auto who = ssrc_users_.find(ssrc);
+                    if (who != ssrc_users_.end())
+                    {
+                        gain *= owner_.gain_of(who->second);
+                    }
+                    for (size_t i = 0; i < take; ++i)
+                    {
+                        out[i] += source.samples[i] * gain;
+                    }
                 }
+                // Deafen still drains the queue: a person who keeps talking
+                // must not leave a backlog that plays when the player undeafens.
                 source.samples.erase(source.samples.begin(), source.samples.begin() + long(take));
                 any = any || take > 0;
             }
@@ -1078,6 +1105,42 @@ void Engine::set_muted(bool muted)
     impl_->muted = muted;
     std::lock_guard<std::mutex> hold(impl_->lock);
     impl_->status.muted = muted;
+}
+
+void Engine::set_deafened(bool deafened)
+{
+    impl_->deafened = deafened;
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    impl_->status.deafened = deafened;
+}
+
+void Engine::set_user_gain(const std::string &user_id, float gain)
+{
+    if (user_id.empty())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    impl_->gains[user_id] = std::clamp(gain, 0.0f, 2.0f);
+}
+
+void Engine::set_master_gain(float gain)
+{
+    impl_->master = std::clamp(gain, 0.0f, 2.0f);
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    impl_->status.master = impl_->master.load();
+}
+
+float Engine::user_gain(const std::string &user_id) const
+{
+    std::lock_guard<std::mutex> hold(impl_->lock);
+    const auto it = impl_->gains.find(user_id);
+    return it == impl_->gains.end() ? 1.0f : it->second;
+}
+
+float Engine::master_gain() const
+{
+    return impl_->master.load();
 }
 
 Status Engine::status() const

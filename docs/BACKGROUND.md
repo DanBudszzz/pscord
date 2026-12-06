@@ -24,6 +24,7 @@ gateway session and reports the game once the app is gone
 | Presence-only gateway | `src/dc/presence_gateway.cpp` | yes (runs in the daemon) |
 | Go Live signalling, capture, RTP/SRTP/DAVE | `src/dc/presence_gateway.cpp`, `src/stream/` | yes (daemon-owned) |
 | Game Base Go Live card (opt-in) | `src/gamebase/` | yes (daemon-owned) |
+| Phone Go Live remote (`:9192`) | `src/gamebase/gamebase_api.cpp` | yes (daemon-owned) |
 | User-token handoff and storage | `AUTH` in `payload/bg-voice.cpp` | yes (token persisted for the daemon) |
 | Boot autostart through Payload Manager (opt-in) | `src/voice/autostart.cpp`, `tools/autostart.sh` | yes (starts without the app) |
 | Voice media (Opus, DAVE, mic, mix) | `src/voice/engine.cpp` | yes |
@@ -33,6 +34,20 @@ The daemon starts at app launch (presence needs it before the first game) and
 opens audio only when a call starts. With `/data/ps5discord/autostart.on` and a
 Payload Manager autoload entry, it also starts at boot without the app; see
 `docs/PRESENCE.md`.
+
+The payload sets its own process name to `pscord`
+(`sceKernelSetProcessName`), so Payload Manager shows `pscord` instead of the
+generic `payload.elf`. On restart it replaces only the pid it logged itself,
+checked against that process's start time and only while that pid actually
+holds port 9191; it never kills every process called `payload.elf`, which would
+also hit the frame-generation payload.
+
+When only the daemon is rebuilt, copy the new ELF to **both**
+`/data/homebrew/<title-id>/payload/bg-voice.elf` and
+`/data/pldmgr/bg-voice.elf`. With `autostart.on`, the daemon republishes the
+installed app copy over the pldmgr one at every start, so updating only the
+pldmgr file reverts the daemon on the next launch. `tools/autostart.sh enable`
+uploads to both when the app folder exists and registers the pldmgr payload.
 
 ## Milestone 2 — the session moves into the core
 
@@ -100,6 +115,18 @@ resource-arbitrator feature. It is the same encoder the console's recorder
 uses, and it needs the payload's privileges. The module name and call
 signatures differ between firmware lines.
 
+`stream_avcap.c` picks the parameter block from `kernel_get_fw_version()`:
+
+| Firmware | Capture path |
+| --- | --- |
+| 11.60 / 13.00 | base block (`needs_delta=0`, `is_1360=0`) |
+| 13.40–13.5x | 13.00-style block shifted by 8 bytes (`needs_delta=1`) |
+| 13.60 and later | 0x2e8-byte 13.60 block and its optional scan-in/bitrate helpers |
+
+This console is 11.60 (`fw=0x11600005`) and uses the base path. The 13.60 path is
+ported from `dcord` #13; it is implemented but has not been run on 13.60
+hardware. The phone remote and the toasts do not depend on any of this.
+
 `abhi245y/dcord` reaches a similar result by looping a Remote Play session back
 into the console and taking over a USB DualSense. Its Go Live code is
 AGPL-3.0-or-later; it was consulted for behaviour, not copied.
@@ -153,6 +180,17 @@ The app talks to the daemon over `STREAM START|STOP|AUTO|SOURCE|PRESET` and
 and `stream_dave=` for the call screen. The Streaming settings page offers the
 source and the four quality presets (720p30, 720p60, 1080p30, 1080p60); a
 change applies to the next start.
+
+The same controls are available without the app, from a phone on the LAN:
+`http://<PS5-IP>:9192/` serves a self-contained page backed by the daemon's
+`/api/*` JSON. It works on every firmware and while a game is running, and the
+daemon raises a system toast when the stream goes live, ends or fails. The page
+also lists the account's servers and each server's voice channels with their
+occupants, read from the same gateway session the daemon already keeps for
+presence. From the page the player can move between channels, leave the call,
+set self mute/deafen, and mix each person's level locally. A quality or source
+change applies to the next start, not to a running stream. See
+[REMOTE.md](REMOTE.md).
 
 The daemon logs the stream to `/data/ps5discord/stream.log` (redacted like
 `bg-voice.log`).
