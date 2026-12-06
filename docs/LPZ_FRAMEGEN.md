@@ -54,6 +54,15 @@ same focus/close transitions.
    buffer is the configuration its own issues call out as the one that freezes
    the console on close. Streaming HDR frame generation is the riskiest mix.
 
+## What PSCord cannot do to LPZ
+
+The daemon renames itself `pscord`. On start it kills only `party-audio*`
+stragglers and the previous daemon pid, and that pid must still hold port 9191
+and match the start time it logged. It never kills by the name `payload.elf`,
+which is also what LPZ appears as, so restarting the daemon cannot take frame
+generation down. Go Live also never writes the game's video output; it only
+reads the system encoder.
+
 ## What to do
 
 - Use **Whole screen** as the Go Live source when the Home menu has to stay in

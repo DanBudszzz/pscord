@@ -5,6 +5,7 @@
 #include "voice/bg_client.hpp"
 
 #include "voice/bg_protocol.hpp"
+#include "voice/mic.hpp"
 
 #include "audio/stream_ring.hpp"
 
@@ -33,7 +34,9 @@ bool send_all(int fd, const char *data, size_t size)
     size_t sent = 0;
     while (sent < size)
     {
-        const ssize_t n = ::send(fd, data + sent, size - sent, 0);
+        // The daemon can be replaced mid-call (Go Live restarts it); a plain
+        // send would raise SIGPIPE in the app, whose default action is death.
+        const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
         if (n <= 0)
         {
             return false;
@@ -673,6 +676,138 @@ void start_relay(hui::audio::StreamRing *ring)
             }
         })
         .detach();
+}
+
+namespace
+{
+
+std::atomic<bool> mic_wanted{false};
+std::atomic<bool> mic_thread_started{false};
+
+// One connection per attach; the daemon keeps it open and reads PCM until the
+// socket closes. "MICIN <rate>" is answered with OK when the daemon accepts.
+bool mic_connect(int *out_fd, int rate)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        return false;
+    }
+    timeval tv{};
+    tv.tv_sec = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kPort);
+    addr.sin_addr.s_addr = inet_addr(kHost);
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+    {
+        ::close(fd);
+        return false;
+    }
+    char command[32];
+    const int n = std::snprintf(command, sizeof(command), "MICIN %d\n", rate);
+    char reply[4] = {};
+    if (n <= 0 || !send_all(fd, command, size_t(n)) || ::recv(fd, reply, 3, MSG_WAITALL) != 3 ||
+        std::memcmp(reply, "OK\n", 3) != 0)
+    {
+        ::close(fd);
+        return false;
+    }
+    *out_fd = fd;
+    return true;
+}
+
+void mic_relay_loop()
+{
+    for (;;)
+    {
+        while (!mic_wanted.load())
+        {
+            ::usleep(200 * 1000);
+        }
+        voice::Mic mic;
+        std::string error;
+        int attempts = 0;
+        // The in-app engine releases the microphone a moment after the daemon
+        // takes the call; retry briefly instead of giving up on that race.
+        while (mic_wanted.load() && !mic.open(error))
+        {
+            if (attempts++ == 0 || attempts % 20 == 0)
+            {
+                std::printf("[voice] mic relay: %s\n", error.c_str());
+            }
+            if (attempts >= 50)
+            {
+                std::printf("[voice] mic relay: giving up until the next call\n");
+                mic_wanted.store(false);
+                break;
+            }
+            ::usleep(100 * 1000);
+        }
+        if (!mic_wanted.load())
+        {
+            continue;
+        }
+        const int rate = mic.rate();
+        bool reported = false;
+        std::vector<int16_t> frame;
+        while (mic_wanted.load())
+        {
+            int fd = -1;
+            if (!mic_connect(&fd, rate))
+            {
+                if (!reported)
+                {
+                    std::printf("[voice] mic relay: daemon did not accept MICIN\n");
+                    reported = true;
+                }
+                ::usleep(1000 * 1000);
+                continue;
+            }
+            reported = false;
+            std::printf("[voice] mic relay attached rate=%d\n", rate);
+            while (mic_wanted.load())
+            {
+                if (!mic.pop(frame))
+                {
+                    ::usleep(2 * 1000);
+                    continue;
+                }
+                if (!send_all(fd, reinterpret_cast<const char *>(frame.data()),
+                              frame.size() * sizeof(int16_t)))
+                {
+                    break;
+                }
+            }
+            ::close(fd);
+            std::printf("[voice] mic relay lost\n");
+            if (!mic_wanted.load())
+            {
+                break;
+            }
+            ::usleep(500 * 1000);
+        }
+        mic.close();
+    }
+}
+
+} // namespace
+
+void start_mic_relay()
+{
+    mic_wanted.store(true);
+    if (mic_thread_started.exchange(true))
+    {
+        return;
+    }
+    std::thread(mic_relay_loop).detach();
+}
+
+void stop_mic_relay()
+{
+    mic_wanted.store(false);
 }
 
 } // namespace voice::bg

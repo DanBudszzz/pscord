@@ -73,4 +73,10 @@ Status live(const Status &local);
 // the daemon plays into ring (the app's main-port call stream). Call once.
 void start_relay(hui::audio::StreamRing *ring);
 
+// Stream this app's microphone to the daemon while it owns the call. A payload
+// has no application identity, so sceAudioInOpen is refused there; the app
+// captures instead. Stop it before the in-app engine opens the microphone.
+void start_mic_relay();
+void stop_mic_relay();
+
 } // namespace voice::bg

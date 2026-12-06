@@ -7,6 +7,7 @@
 
 #include "voice/bg_protocol.hpp"
 #include "voice/engine.hpp"
+#include "voice/mic_relay.hpp"
 
 #include "audio/mixer.hpp"
 #include "audio/stream_ring.hpp"
@@ -176,6 +177,54 @@ void link_reader(int fd) {
         log_line("app link lost");
     }
     ::close(fd);
+}
+
+// The app's microphone. PSCord is a title, so sceAudioInOpen works there even
+// though this payload has no application identity to open it with. The app
+// sends mono S16 PCM; the voice engine encodes it exactly as if the capture
+// had happened in this process. The socket stays open for the whole call.
+void mic_reader(int fd, int rate) {
+    const unsigned generation = voice::MicRelay::instance().attach(rate);
+    log_line("mic relay attached rate=%d", rate);
+    std::vector<int16_t> samples;
+    char buf[4096];
+    char odd = 0;
+    bool has_odd = false;
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        size_t i = 0;
+        samples.clear();
+        // TCP split the stream wherever it liked, so one byte may be left over
+        // from the previous read; join it before decoding little-endian S16.
+        if (has_odd) {
+            const uint16_t lo = uint16_t((unsigned char)odd);
+            const uint16_t hi = uint16_t((unsigned char)buf[0]);
+            samples.push_back(int16_t(uint16_t(lo | (hi << 8))));
+            i = 1;
+            has_odd = false;
+        }
+        for (; i + 1 < size_t(n); i += 2) {
+            const uint16_t lo = uint16_t((unsigned char)buf[i]);
+            const uint16_t hi = uint16_t((unsigned char)buf[i + 1]);
+            samples.push_back(int16_t(uint16_t(lo | (hi << 8))));
+        }
+        if (i < size_t(n)) {
+            odd = buf[i];
+            has_odd = true;
+        }
+        if (!samples.empty()) {
+            voice::MicRelay::instance().push(samples.data(), samples.size());
+        }
+    }
+    voice::MicRelay::instance().detach(generation);
+    ::close(fd);
+    log_line("mic relay lost");
 }
 
 std::string presence_token() {
@@ -604,6 +653,7 @@ std::string handle(const std::string& line) {
         std::ostringstream out;
         out << "OK phase=" << int(st.phase) << " audio=" << (g_audio ? 1 : 0)
             << " mic=" << (st.mic ? 1 : 0) << " pump=" << (g_pump.load() >= 0 ? 1 : 0)
+            << " mic_relay=" << (voice::MicRelay::instance().active() ? 1 : 0)
             << " presence=" << (presence_token().empty() ? 0 : 1)
             << " stream=" << int(live.phase) << " stream_armed=" << (live.armed ? 1 : 0)
             << " stream_viewers=" << live.viewers << " stream_fps=" << live.fps
@@ -1052,6 +1102,20 @@ int main() {
             } else {
                 log_line("relay attached");
             }
+            continue;
+        }
+        if (line.rfind("MICIN", 0) == 0) {
+            // "MICIN <rate>". The app captures and streams PCM; this socket
+            // stays open. 16 kHz is the voice-chat port the app opens first.
+            int rate = 48000;
+            if (line.size() > 6) {
+                const int asked = std::atoi(line.c_str() + 6);
+                if (asked == 16000 || asked == 48000) {
+                    rate = asked;
+                }
+            }
+            ::send(fd, "OK\n", 3, 0);
+            std::thread(mic_reader, fd, rate).detach();
             continue;
         }
         if (line.rfind("PUMP", 0) == 0) {

@@ -1108,6 +1108,7 @@ void Client::leave_voice()
         [this]
         {
             voice::bg::leave(nullptr);
+            voice::bg::stop_mic_relay();
             voice::Engine::instance().stop();
             if (!voice_guild_.empty())
             {
@@ -1184,6 +1185,10 @@ void Client::toggle_stream()
                 // call audio, so the player does not have to close it.
                 presence_yielded_ = true;
                 voice::bg::set_presence_yield(true, nullptr);
+                // The daemon owns the call now. Release the microphone and
+                // capture it here, where sceAudioInOpen is allowed.
+                voice::Engine::instance().stop();
+                voice::bg::start_mic_relay();
             }
             voice::bg::set_stream_auto(!live.stream_armed, nullptr);
             if (live.stream_armed)
@@ -1191,6 +1196,7 @@ void Client::toggle_stream()
                 // Stopping: take the channel back so the app owns voice again.
                 voice::bg::set_presence_yield(false, nullptr);
                 presence_yielded_ = false;
+                voice::bg::stop_mic_relay();
                 rejoin_voice();
             }
         });
@@ -1263,8 +1269,11 @@ void Client::maybe_start_voice()
         if (line.find("audio=1") != std::string::npos)
         {
             voice::Engine::instance().stop();
+            // A payload cannot open the microphone; the app captures for it.
+            voice::bg::start_mic_relay();
             return;
         }
+        voice::bg::stop_mic_relay();
         voice::bg::leave(nullptr);
         std::printf("[voice] background has no speakers; using the in-app engine\n");
     }
@@ -1272,6 +1281,7 @@ void Client::maybe_start_voice()
     {
         std::printf("[voice] background join failed: %s\n", error.c_str());
     }
+    voice::bg::stop_mic_relay();
     voice::Engine::instance().start(info);
 }
 
@@ -1353,6 +1363,7 @@ void Client::voice_state(const void *state, const std::string &guild_id)
         }
         std::printf("[voice] left guild=%s\n", guild_id.c_str());
         voice::bg::leave(nullptr);
+        voice::bg::stop_mic_relay();
         voice::Engine::instance().stop();
         voice_guild_.clear();
         voice_channel_.clear();
@@ -1479,6 +1490,8 @@ void Client::remote_watchdog()
         {
             presence_yielded_ = true;
             voice::bg::set_presence_yield(true, nullptr);
+            voice::Engine::instance().stop();
+            voice::bg::start_mic_relay();
             voice::bg::set_stream_auto(true, nullptr);
         }
         else
@@ -1486,6 +1499,7 @@ void Client::remote_watchdog()
             voice::bg::set_stream_auto(false, nullptr);
             voice::bg::set_presence_yield(false, nullptr);
             presence_yielded_ = false;
+            voice::bg::stop_mic_relay();
             rejoin_voice();
         }
         std::printf("[remote] stream %s\n", start ? "start" : "stop");
@@ -1532,6 +1546,7 @@ void Client::logout()
         [this]
         {
             voice::Engine::instance().stop();
+            voice::bg::stop_mic_relay();
             logout_requested_ = true;
             reconnect_now_ = true;
             token_.clear();
