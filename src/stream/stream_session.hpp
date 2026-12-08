@@ -73,7 +73,7 @@ class Session
     static Session &instance();
 
     bool running() const;
-    bool start(const Target &target, const Options &options);
+    bool start(const Target &target, const Options &options, std::uint64_t diagnostic_attempt = 0);
     void stop();
     Status status() const;
 

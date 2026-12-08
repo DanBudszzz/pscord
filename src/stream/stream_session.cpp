@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include "stream/rtp_packetizer.hpp"
 #include "stream/srtp_frame.hpp"
 #include "stream/stream_dave.hpp"
+#include "stream/stream_diagnostics.hpp"
 
 extern "C"
 {
@@ -121,6 +123,7 @@ void send_bin(net::WebSocket &ws, std::uint8_t op, const std::vector<std::uint8_
 // The RTP socket, the SRTP keys and the DAVE encryptor, shared with the pumps.
 struct Media
 {
+    diag::Meter meter;
     int fd = -1;
     sockaddr_in peer{};
     RtpSealer sealer;
@@ -132,14 +135,18 @@ struct Media
     std::uint16_t audio_seq = 0;
 
     bool send(const std::uint8_t *header, std::size_t header_len, const std::uint8_t *payload,
-              std::size_t payload_len)
+              std::size_t payload_len, diag::Delivery &delivery)
     {
         const auto packet = sealer.seal(header, header_len, payload, payload_len);
         if (packet.empty())
         {
+            ++delivery.seal_fail;
             return false;
         }
-        return ::send(fd, packet.data(), packet.size(), 0) == ssize_t(packet.size());
+        const auto sent = ::send(fd, packet.data(), packet.size(), 0);
+        const int error = sent < 0 ? errno : 0;
+        return delivery.udp_result(sent, packet.size(), header_len >= 2 && (header[1] & 0x80) != 0,
+                                   error);
     }
 };
 
@@ -193,6 +200,11 @@ struct Session::Impl
     Status status;
     Target target;
     Options options;
+    diag::Ticket ticket = 0;
+    void mark(diag::Stage stage, int value = 0) const
+    {
+        diag::journal().mark(ticket, stage, value);
+    }
     std::atomic<bool> stop{false};
     std::atomic<bool> running{false};
     std::atomic<bool> game_running{false};
@@ -229,15 +241,13 @@ struct Session::Impl
 void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t start_ms)
 {
     std::vector<std::uint8_t> raw(kRawFrameCap);
-    std::uint64_t stat_at = steady_ms();
-    std::uint64_t stat_bytes = 0;
-    std::uint32_t stat_frames = 0;
     std::uint64_t privacy_since = 0;
 
     while (!stop.load(std::memory_order_relaxed) && !pumps_stop.load(std::memory_order_relaxed))
     {
         if (want_keyframe.exchange(false))
         {
+            media.meter.add(diag::Count::keyframe_requests);
             stream_avcap_request_keyframe(cap);
         }
 
@@ -246,6 +256,7 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
         int n = stream_avcap_read_video(cap, raw.data(), raw.size(), &is_keyframe, &pts);
         if (n == STREAM_AVCAP_NOTHING)
         {
+            media.meter.add(diag::Count::no_video_data);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
@@ -259,6 +270,7 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
         }
         if (n == 0)
         {
+            media.meter.add(diag::Count::privacy_drops);
             const std::uint64_t now = steady_ms();
             if (privacy_since == 0)
             {
@@ -287,45 +299,29 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
             slog("[stream] game back, resuming\n");
         }
 
+        const auto nal = diag::inspect_annex_b(raw.data(), size_t(n));
+        media.meter.video_input(nal, is_keyframe != 0);
         const auto encrypted = media.dave->encrypt(true, media.video_ssrc, raw.data(), size_t(n));
         if (encrypted.empty())
         {
+            media.meter.add(diag::Count::video_transform_empty);
             continue;
         }
 
         const std::uint32_t timestamp = std::uint32_t((steady_ms() - start_ms) * 90ULL);
+        diag::Delivery delivery;
         packetize_h264(encrypted.data(), encrypted.size(), timestamp, media.video_ssrc,
                        &media.video_seq,
-                       [&media](const std::uint8_t *header, std::size_t header_len,
-                                const std::uint8_t *payload, std::size_t payload_len)
-                       { return media.send(header, header_len, payload, payload_len); });
+                       [&media, &delivery](const std::uint8_t *header, std::size_t header_len,
+                                           const std::uint8_t *payload, std::size_t payload_len)
+                       { return media.send(header, header_len, payload, payload_len, delivery); });
+        media.meter.output(true, delivery, nal);
 
         if (poll_rtcp(media.fd))
         {
+            media.meter.add(diag::Count::rtcp_requests);
+            media.meter.add(diag::Count::keyframe_requests);
             stream_avcap_request_keyframe(cap);
-        }
-
-        stat_bytes += encrypted.size();
-        ++stat_frames;
-        {
-            std::lock_guard<std::mutex> hold(mu);
-            ++status.frames;
-            if (is_keyframe)
-            {
-                ++status.keyframes;
-            }
-            status.dave = media.dave->active_version() > 0;
-        }
-        const std::uint64_t now = steady_ms();
-        if (now - stat_at >= 1000)
-        {
-            std::lock_guard<std::mutex> hold(mu);
-            const std::uint64_t dt = now - stat_at;
-            status.kbps = std::uint32_t((stat_bytes * 8ULL) / dt);
-            status.fps = std::uint32_t((stat_frames * 1000ULL) / dt);
-            stat_at = now;
-            stat_bytes = 0;
-            stat_frames = 0;
         }
     }
 }
@@ -358,17 +354,20 @@ void Session::Impl::audio_pump(Media &media, stream_avcap_t *cap)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
+        media.meter.add(diag::Count::audio_inputs);
         const auto encrypted = media.dave->encrypt(false, media.audio_ssrc, opus.data(), size_t(n));
         if (!encrypted.empty())
         {
-            packetize_opus(encrypted.data(), encrypted.size(), timestamp, media.audio_ssrc,
-                           &media.audio_seq,
-                           [&media](const std::uint8_t *header, std::size_t header_len,
+            diag::Delivery delivery;
+            packetize_opus(
+                encrypted.data(), encrypted.size(), timestamp, media.audio_ssrc, &media.audio_seq,
+                [&media, &delivery](const std::uint8_t *header, std::size_t header_len,
                                     const std::uint8_t *payload, std::size_t payload_len)
-                           { return media.send(header, header_len, payload, payload_len); });
-            std::lock_guard<std::mutex> hold(mu);
-            ++status.audio_packets;
+                { return media.send(header, header_len, payload, payload_len, delivery); });
+            media.meter.output(false, delivery);
         }
+        else
+            media.meter.add(diag::Count::audio_transform_empty);
         timestamp += 960; // 20 ms at 48 kHz
     }
 }
@@ -380,6 +379,7 @@ void Session::Impl::run()
 
     Target t = target;
     Options o = options;
+    diag::journal().media_begin(ticket, o);
 
     // STREAM_SERVER_UPDATE's endpoint is host[:port][/path]; the path is part
     // of the server URL and dropping it makes the server answer 404.
@@ -408,10 +408,13 @@ void Session::Impl::run()
                     {{"Origin", "https://discord.com"}, {"User-Agent", "PSCord"}}))
     {
         set_phase(Phase::failed, "stream voice connect failed: " + ws.error());
+        mark(diag::Stage::ws_failed);
+        mark(diag::Stage::media_end);
         slog("[stream] connect failed: %s\n", ws.error().c_str());
         return;
     }
     slog("[stream] voice connected to %s:%d%s\n", host.c_str(), port, path.c_str());
+    mark(diag::Stage::ws_connected);
 
     StreamDave dave;
     Media media;
@@ -457,6 +460,8 @@ void Session::Impl::run()
     std::uint64_t heartbeat_ms = kHeartsMs;
     std::uint64_t last_beat = steady_ms();
     std::uint64_t next_video_stats = steady_ms() + 1000;
+    std::uint64_t stat_at = steady_ms();
+    diag::Totals prev{};
     std::int64_t seq_ack = -1;
 
     auto stop_pumps = [&]
@@ -477,12 +482,14 @@ void Session::Impl::run()
         cap = stream_avcap_open(&cfg);
         if (cap == nullptr)
         {
+            mark(diag::Stage::capture_unavailable, game_running.load() ? 1 : 0);
             set_phase(Phase::paused, "waiting for a game");
             next_capture_ms = steady_ms() + retry_ms;
             retry_ms = std::min<std::uint64_t>(retry_ms * 2, kRetryCaptureMaxMs);
             return;
         }
         video_dead.store(false);
+        mark(diag::Stage::capture_open, game_running.load() ? 1 : 0);
         pumps_stop.store(false);
         start_ms = steady_ms();
         video = std::thread([this, &media, cap, start_ms] { video_pump(media, cap, start_ms); });
@@ -510,27 +517,35 @@ void Session::Impl::run()
         if (now >= next_video_stats)
         {
             next_video_stats = now + 1000;
-            // "live" only says OpenVideo and Start returned. Without a frame
-            // count a frozen tap, a Home-menu tap that never delivers and a
-            // healthy stream all read the same in the log, so every second
-            // says how many frames actually left the encoder.
-            std::uint32_t frames = 0;
-            std::uint32_t fps = 0;
-            std::uint32_t kbps = 0;
-            Phase phase_now = Phase::idle;
+            const auto totals = media.meter.read();
+            const int active = dave.active_version();
+            const auto dt = std::max<std::uint64_t>(now - stat_at, 1);
+            const auto frames = totals.get(diag::Count::video_complete);
+            const auto fps =
+                std::uint32_t((frames - prev.get(diag::Count::video_complete)) * 1000 / dt);
+            const auto kbps = std::uint32_t(
+                (totals.get(diag::Count::video_bytes) - prev.get(diag::Count::video_bytes)) * 8 /
+                dt);
+            const Phase phase_now = phase();
             {
                 std::lock_guard<std::mutex> hold(mu);
-                frames = status.frames;
-                fps = status.fps;
-                kbps = status.kbps;
-                phase_now = status.phase;
+                status.frames = std::uint32_t(frames);
+                status.keyframes = std::uint32_t(totals.get(diag::Count::video_idr_complete));
+                status.audio_packets = std::uint32_t(totals.get(diag::Count::audio_packets));
+                status.dave = active > 0;
+                status.fps = fps;
+                status.kbps = kbps;
             }
-            slog("[stream] video frames=%u fps=%u kbps=%u phase=%s\n", frames, fps, kbps,
-                 phase_name(phase_now));
+            diag::journal().sample(ticket, totals, phase_now, active);
+            prev = totals;
+            stat_at = now;
+            slog("[stream] video frames=%u fps=%u kbps=%u phase=%s\n", std::uint32_t(frames), fps,
+                 kbps, phase_name(phase_now));
         }
 
         if (pumps && video_dead.load())
         {
+            mark(diag::Stage::capture_ended);
             stop_pumps();
             if (cap != nullptr)
             {
@@ -552,6 +567,9 @@ void Session::Impl::run()
         const auto result = ws.receive(frame, 100);
         if (result == net::WebSocket::Result::closed)
         {
+            mark(diag::Stage::ws_closed, ws.close_code());
+            if (!stop.load(std::memory_order_relaxed))
+                set_phase(Phase::failed, "Stream media connection closed");
             slog("[stream] voice ws closed (%d)\n", ws.close_code());
             break;
         }
@@ -589,6 +607,7 @@ void Session::Impl::run()
                     op == 29 ? dave.on_commit(payload, len) : dave.on_welcome(payload, len);
                 if (transition.invalid)
                 {
+                    mark(diag::Stage::dave_invalid);
                     ws.send_text(
                         json{{"op", 31}, {"d", {{"transition_id", transition.id}}}}.dump());
                     const auto key_package =
@@ -625,6 +644,7 @@ void Session::Impl::run()
 
         if (op == 8) // HELLO
         {
+            mark(diag::Stage::hello);
             const int interval = int(d.value("heartbeat_interval", 13750.0));
             heartbeat_ms = std::uint64_t(interval > 0 ? interval : kHeartsMs);
             last_beat = steady_ms();
@@ -653,6 +673,7 @@ void Session::Impl::run()
                           sizeof(media.peer)) != 0)
             {
                 set_phase(Phase::failed, "stream UDP socket failed");
+                mark(diag::Stage::udp_failed);
                 break;
             }
             timeval tv{1, 0};
@@ -681,9 +702,11 @@ void Session::Impl::run()
             if (address.empty())
             {
                 set_phase(Phase::failed, "stream IP discovery failed");
+                mark(diag::Stage::discovery_failed);
                 break;
             }
 
+            mark(diag::Stage::udp_ready);
             const bool aes = crypto_aead_aes256gcm_is_available() != 0;
             media.sealer.set_cipher(aes ? seal_gcm : seal_xchacha);
             json codecs = json::array();
@@ -712,6 +735,15 @@ void Session::Impl::run()
         else if (op == 4) // SESSION_DESCRIPTION
         {
             const int version = d.value("dave_protocol_version", 0);
+            mark(diag::Stage::description, version);
+            const auto codec = d.find("video_codec");
+            mark(diag::Stage::video_codec, codec == d.end() || !codec->is_string()  ? 0
+                                           : (*codec == "H264" || *codec == "h264") ? 1
+                                                                                    : 2);
+            const auto mode = d.value("mode", std::string());
+            mark(diag::Stage::transport_mode, mode == "aead_aes256_gcm_rtpsize"           ? 1
+                                              : mode == "aead_xchacha20_poly1305_rtpsize" ? 2
+                                                                                          : 0);
             if (d.contains("secret_key") && d["secret_key"].is_array() &&
                 d["secret_key"].size() == 32)
             {
@@ -721,7 +753,10 @@ void Session::Impl::run()
                     key[i] = std::uint8_t(d["secret_key"][i].get<int>());
                 }
                 media.sealer.set_key(key);
+                mark(diag::Stage::transport_key, 1);
             }
+            else
+                mark(diag::Stage::transport_key, 0);
             media.sealer.set_cipher(
                 d.value("mode", std::string()) == "aead_xchacha20_poly1305_rtpsize" ? seal_xchacha
                                                                                     : seal_gcm);
@@ -757,6 +792,7 @@ void Session::Impl::run()
         }
         else if (op == 11) // CLIENTS_CONNECT
         {
+            mark(diag::Stage::viewer_connected);
             for (const auto &id : d.value("user_ids", json::array()))
             {
                 if (id.is_string())
@@ -795,6 +831,8 @@ void Session::Impl::run()
     }
 
     stop_pumps();
+    mark(diag::Stage::media_end);
+    diag::journal().sample(ticket, media.meter.read(), phase(), dave.active_version(), true);
     if (cap != nullptr)
     {
         stream_avcap_close(cap);
@@ -824,7 +862,7 @@ bool Session::running() const
     return impl_->running.load();
 }
 
-bool Session::start(const Target &target, const Options &options)
+bool Session::start(const Target &target, const Options &options, std::uint64_t diagnostic_attempt)
 {
     std::lock_guard<std::mutex> life(impl_->life);
     if (impl_->running.load())
@@ -833,6 +871,7 @@ bool Session::start(const Target &target, const Options &options)
     }
     impl_->target = target;
     impl_->options = options;
+    impl_->ticket = diagnostic_attempt;
     impl_->stop.store(false);
     impl_->video_dead.store(false);
     impl_->want_keyframe.store(false);
