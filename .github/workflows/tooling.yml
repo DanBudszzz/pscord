@@ -59,7 +59,7 @@ jobs:
       - name: Install native toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-18 clang-format-18 clang-tidy-18 lld-18 make ninja-build ccache pkg-config tar unzip wget git libssl-dev
+          sudo apt-get install --yes clang-18 clang-format-18 clang-tidy-18 lld-18 make ninja-build ccache pkg-config tar unzip wget git libssl-dev libsodium-dev nlohmann-json3-dev
 
       - name: Restore dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -152,6 +152,9 @@ jobs:
 
       - name: Run host integration tests
         run: make test-integration
+
+      - name: Verify Go Live sender reports against a loopback receiver
+        run: make test-stream-sender
 
       - name: Reproduce clean-room runtime shim
         run: make libc

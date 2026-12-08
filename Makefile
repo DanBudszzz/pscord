@@ -84,7 +84,10 @@ test-deps:
 	@printf '%s\n' '==> [test-deps] Fetching the pinned host-only GoogleTest source'
 	@bash tools/setup-test-dependencies.sh >/dev/null
 
-.PHONY: test-direct-calls
+.PHONY: test-direct-calls test-stream-sender
+test-stream-sender:
+	@bash tools/test-stream-sender.sh
+
 test-direct-calls:
 	@bash tools/test-direct-calls.sh
 

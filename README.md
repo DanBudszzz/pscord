@@ -56,6 +56,10 @@ Checklist of work still ahead. PRs that move any of these forward are welcome.
 - [ ] Publish a CI ccache snapshot; keep the public repo in sync with the private app tree
 - [ ] Keep this roadmap and `docs/PARTY_DAEMON_BG_VOICE.md` accurate as background voice lands
 
+## Go Live troubleshooting
+
+If a viewer is stuck loading, [collect the sender report](docs/STREAM_DIAGNOSTICS.md) to see whether capture produced a keyframe and the socket accepted the complete frame.
+
 ## Screenshots
 
 <p align="center">
