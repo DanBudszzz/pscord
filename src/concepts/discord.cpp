@@ -222,6 +222,12 @@ bool is_voice(const dc::Channel &c)
     return c.type == 2 || c.type == 13;
 }
 
+bool waiting_for_dm_peer(const dc::Channel &c)
+{
+    return c.type == 1 && std::none_of(c.voice_users.begin(), c.voice_users.end(),
+                                       [&](const dc::VoiceUser &u) { return u.id == c.peer_id; });
+}
+
 bool is_forum(const dc::Channel &c)
 {
     return c.type == 15 || c.type == 16;
@@ -364,6 +370,8 @@ class Discord final : public app::Concept
     explicit Discord(app::Context &context) : context_(context)
     {
         keys_.style.theme = keyboard_theme();
+        incoming_.style.theme = keys_.style.theme;
+        incoming_.style.icon_size = 0;
         keys_.style.bindings = ui::KeyboardBindings::standard();
         // R1 sends: Square already deletes, and navigating to Done on a stick
         // is slow for chat. The Done key shows the R1 glyph next to "Send".
@@ -467,6 +475,8 @@ class Discord final : public app::Concept
             return;
         }
 
+        if (update_incoming(input, dt, feedback))
+            return;
         if (composing_)
         {
             update_compose(input, dt, feedback);
@@ -490,7 +500,7 @@ class Discord final : public app::Concept
         if (snap_.state != dc::State::ready)
             return;
 
-        if (!snap_.invite.code.empty())
+        if (show_invite())
         {
             update_invite(input, feedback);
             return;
@@ -532,7 +542,14 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::select);
             return;
         }
-        if (input.is_pressed(Action::jump_prev) && !snap_.voice_channel_id.empty())
+        if (input.is_pressed(Action::jump_next) && dial_target() && snap_.checking_dm.empty())
+        {
+            requested_call_view_ = dial_target()->id;
+            dc::Client::instance().call_dm(requested_call_view_);
+            feedback.play(audio::Cue::select);
+            return;
+        }
+        if (input.is_pressed(Action::jump_prev) && !snap_.voice_guild_id.empty())
         {
             dc::Client::instance().toggle_stream();
             feedback.play(audio::Cue::select);
@@ -573,14 +590,88 @@ class Discord final : public app::Concept
             draw_settings(frame.overlay);
         if (confirm_logout_ && snap_.state == dc::State::ready)
             draw_logout(frame.overlay);
-        if (!snap_.invite.code.empty() && snap_.state == dc::State::ready && !composing_)
+        if (show_invite() && snap_.state == dc::State::ready && !composing_)
             draw_invite(frame.overlay);
+        if (snap_.state == dc::State::ready && incoming_.visible())
+        {
+            frame.glass = true;
+            ui::Canvas canvas{frame.overlay, context_.fonts, frame.glass_texture, clock_};
+            incoming_.draw(canvas);
+        }
         if (update::Updater::instance().blocking())
             draw_update(frame.overlay);
     }
 
   private:
     // ---- input ------------------------------------------------------------
+
+    bool show_invite() const
+    {
+        // A community promotion can wait until a private conversation ends.
+        return !snap_.invite.code.empty() &&
+               (snap_.voice_channel_id.empty() || !snap_.voice_guild_id.empty());
+    }
+
+    const dc::Channel *dial_target() const
+    {
+        const dc::Channel *c = open_channel();
+        if (column_ != Column::messages || !snap_.voice_channel_id.empty() || !c || c->type != 1 ||
+            c->peer_id.empty() || c->id != opened_dm_)
+            return nullptr;
+        return c;
+    }
+
+    bool update_incoming(const InputFrame &input, float dt, app::Feedback &feedback)
+    {
+        incoming_.style.reduced_motion = context_.settings.reduced_motion;
+        incoming_.update(dt);
+        if (incoming_revision_ != snap_.revision)
+        {
+            incoming_revision_ = snap_.revision;
+            const dc::Channel *offer = nullptr;
+            if (snap_.state == dc::State::ready)
+                for (const dc::Guild &g : snap_.guilds)
+                    if (g.id.empty())
+                        for (const dc::Channel &c : g.channels)
+                            if (c.type == 1 && c.call.incoming() &&
+                                c.id != snap_.voice_channel_id &&
+                                (!offer || c.call.message == incoming_message_))
+                                offer = &c;
+            if (!offer)
+            {
+                incoming_.dismiss();
+                incoming_channel_.clear();
+                incoming_message_.clear();
+            }
+            else if (offer->call.message != incoming_message_)
+            {
+                incoming_channel_ = offer->id;
+                incoming_message_ = offer->call.message;
+                const bool switching = !snap_.voice_channel_id.empty();
+                ui::DialogContent dialog;
+                dialog.title = T("%s is calling", offer->name);
+                dialog.body = switching ? T("Answering will leave your current voice call.")
+                                        : T("Incoming voice call");
+                dialog.buttons = {
+                    {switching ? T("Leave and answer") : T("Answer"), ui::ButtonKind::primary},
+                    {T("Decline")}};
+                dialog.default_button = switching ? 1 : 0;
+                incoming_.open(std::move(dialog), feedback);
+                return true; // Never accept with the same press that first displayed the call.
+            }
+        }
+        if (!incoming_.is_open())
+            return false;
+        const ui::Event event = incoming_.handle(input, feedback);
+        if (event == ui::Event::activated || event == ui::Event::cancelled)
+        {
+            const bool answer = event == ui::Event::activated && incoming_.choice() == 0;
+            if (answer)
+                requested_call_view_ = incoming_channel_;
+            dc::Client::instance().respond_to_call(incoming_channel_, incoming_message_, answer);
+        }
+        return true;
+    }
 
     const std::vector<dc::Channel> &channels() const
     {
@@ -655,6 +746,11 @@ class Discord final : public app::Concept
             const auto &list = channels();
             if (column_ == Column::guilds)
                 column_ = Column::channels;
+            else if (column_ == Column::messages && !snap_.voice_channel_id.empty() &&
+                     snap_.voice_guild_id.empty() && snap_.channel_id == snap_.voice_channel_id)
+            {
+                call_view_ = true;
+            }
             else if (column_ == Column::messages && in_post_list() &&
                      post_ < static_cast<int>(posts().size()))
             {
@@ -675,6 +771,7 @@ class Discord final : public app::Concept
                 else
                 {
                     call_view_ = false;
+                    opened_dm_ = picked.type == 1 ? picked.id : std::string();
                     dc::Client::instance().open_channel(picked.id);
                     column_ = Column::messages;
                     scroll_ = 0;
@@ -852,6 +949,12 @@ class Discord final : public app::Concept
 
     void refresh()
     {
+        if (!requested_call_view_.empty() && snap_.voice_channel_id == requested_call_view_)
+        {
+            call_view_ = true;
+            composing_ = settings_open_ = confirm_logout_ = false;
+            requested_call_view_.clear();
+        }
         if (snap_.qr_url != qr_url_)
         {
             qr_url_ = snap_.qr_url;
@@ -951,21 +1054,26 @@ class Discord final : public app::Concept
     {
         const auto &fonts = context_.fonts;
         const dc::Channel &call = *call_channel();
-        const voice::Status status = voice::bg::live(voice::Engine::instance().status());
+        const bool direct = call.type == 1;
+        const voice::Status status = call_status();
         const float x0 = layout::chat_x;
         const float w = 1920 - x0;
         list.rounded_rect({x0, 0, w, 1080}, 0, Color::rgb(0x000000));
 
-        discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
+        if (direct)
+            draw_avatar(list, call.icon_url, x0 + 42, 36, 18, call.id, call.name);
+        else
+            discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
         label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header, 700);
-        const ui::Hint hints[] = {
-            {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")},
-            {ui::Button::l2, status.stream         ? T("Stop Streaming")
-                             : status.stream_armed ? T("Stop Stream")
-                                                   : T("Go Live")},
-            {ui::Button::triangle, T("Leave")},
-            {ui::Button::circle, T("Back")},
-        };
+        ui::Hint hints[4];
+        int count = 0;
+        hints[count++] = {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")};
+        if (!direct)
+            hints[count++] = {ui::Button::l2, status.stream         ? T("Stop Streaming")
+                                              : status.stream_armed ? T("Stop Stream")
+                                                                    : T("Go Live")};
+        hints[count++] = {ui::Button::triangle, direct ? T("Hang up") : T("Leave")};
+        hints[count++] = {ui::Button::circle, T("Back")};
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
         hint_layout.text_size = 20;
@@ -973,7 +1081,7 @@ class Discord final : public app::Concept
         hint_layout.item_gap = 28;
         ui::GlyphStyle style = ui::GlyphStyle::dark();
         style.label = palette::muted;
-        ui::draw_hints(list, fonts, style, hints, 4, 1920 - 24, true, hint_layout);
+        ui::draw_hints(list, fonts, style, hints, count, 1920 - 24, true, hint_layout);
 
         const std::vector<dc::VoiceUser> &people = call.voice_users;
         const int n = std::max(1, static_cast<int>(people.size()));
@@ -993,7 +1101,20 @@ class Discord final : public app::Concept
         }
         const float grid_h = tile_h * static_cast<float>(rows) + gap * static_cast<float>(rows - 1);
         const float top = area_y + (area_h - grid_h) * 0.5f;
-        for (int i = 0; i < static_cast<int>(people.size()); ++i)
+        const bool waiting = waiting_for_dm_peer(call);
+        if (waiting)
+        {
+            const float cx = area_x + area_w * 0.5f;
+            const float cy = area_y + area_h * 0.5f;
+            draw_avatar(list, call.icon_url, cx, cy - 44, 64, call.id, call.name);
+            const auto name = fonts.semibold.font->fit(call.name, 34, area_w - 96);
+            ui::text(list, fonts.semibold, name, cx, cy + 77, 34, palette::header,
+                     gfx::Align::center);
+            ui::text(list, fonts.regular,
+                     call.call.ringing_peer ? T("Ringing…") : T("Waiting for the other person"), cx,
+                     cy + 119, 24, palette::muted, gfx::Align::center);
+        }
+        for (int i = 0; !waiting && i < static_cast<int>(people.size()); ++i)
         {
             const dc::VoiceUser &u = people[static_cast<std::size_t>(i)];
             const int row = i / cols;
@@ -1030,6 +1151,7 @@ class Discord final : public app::Concept
 
         const float cx = x0 + w * 0.5f;
         const float cy = 1080 - 84;
+        const float offset = direct ? 64.0f : 112.0f;
         if (status.phase != voice::Phase::connected || !status.mic_error.empty())
         {
             const std::string note =
@@ -1039,30 +1161,35 @@ class Discord final : public app::Concept
         }
         // Microphone, Go Live, leave. Go Live is white when off, green when
         // armed for the next game, red while it is publishing.
-        list.circle(cx - 112, cy, 36, snap_.voice_muted ? palette::white : Color::rgb(0x2b2d31));
-        draw_mic(list, cx - 112, cy, 30, snap_.voice_muted ? Color::rgb(0x2b2d31) : palette::white,
-                 snap_.voice_muted);
+        list.circle(cx - offset, cy, 36, snap_.voice_muted ? palette::white : Color::rgb(0x2b2d31));
+        draw_mic(list, cx - offset, cy, 30,
+                 snap_.voice_muted ? Color::rgb(0x2b2d31) : palette::white, snap_.voice_muted);
         const Color stream_fill = status.stream         ? palette::red
                                   : status.stream_armed ? palette::green
                                                         : Color::rgb(0x2b2d31);
-        list.circle(cx, cy, 36, stream_fill);
-        draw_screen(list, cx, cy, 30,
-                    status.stream || status.stream_armed ? palette::white : palette::muted);
+        if (!direct)
+        {
+            list.circle(cx, cy, 36, stream_fill);
+            draw_screen(list, cx, cy, 30,
+                        status.stream || status.stream_armed ? palette::white : palette::muted);
+        }
         if (status.stream || status.stream_armed)
         {
             ui::text(list, fonts.semibold, status.stream ? T("LIVE") : T("Stream ready"), cx,
                      cy - 50, 18, status.stream ? palette::red : palette::green,
                      gfx::Align::center);
         }
-        list.circle(cx + 112, cy, 36, palette::red);
-        draw_hang_up(list, cx + 112, cy + 2, 34, palette::white);
+        list.circle(cx + offset, cy, 36, palette::red);
+        draw_hang_up(list, cx + offset, cy + 2, 34, palette::white);
         const ui::GlyphStyle glyphs = ui::GlyphStyle::dark();
         ui::draw_button(list, fonts, glyphs, ui::Button::r2,
-                        cx - 112 - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
-        ui::draw_button(list, fonts, glyphs, ui::Button::l2,
-                        cx - ui::button_width(ui::Button::l2, 24) * 0.5f, cy + 58, 24);
+                        cx - offset - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
+        if (!direct)
+            ui::draw_button(list, fonts, glyphs, ui::Button::l2,
+                            cx - ui::button_width(ui::Button::l2, 24) * 0.5f, cy + 58, 24);
         ui::draw_button(list, fonts, glyphs, ui::Button::triangle,
-                        cx + 112 - ui::button_width(ui::Button::triangle, 24) * 0.5f, cy + 58, 24);
+                        cx + offset - ui::button_width(ui::Button::triangle, 24) * 0.5f, cy + 58,
+                        24);
     }
 
     float chat_right() const
@@ -1796,7 +1923,7 @@ class Discord final : public app::Concept
             return (dms ? layout::dm_row_h : layout::row_h) +
                    layout::voice_user_h * static_cast<float>(c.voice_users.size());
         };
-        const voice::Status call = voice::bg::live(voice::Engine::instance().status());
+        const voice::Status call = call_status();
 
         float cursor_y = top + (dms ? 44.0f : 0.0f);
         float cursor_h = layout::dm_row_h;
@@ -1907,6 +2034,14 @@ class Discord final : public app::Concept
         return snap_.voice_channel_id.empty() ? 0.0f : layout::voice_panel_h;
     }
 
+    voice::Status call_status() const
+    {
+        auto local = voice::Engine::instance().status();
+        return !snap_.voice_channel_id.empty() && snap_.voice_guild_id.empty()
+                   ? local
+                   : voice::bg::live(local);
+    }
+
     // Discord's "Voice Connected" box: signal bars, state, channel / server, leave.
     void draw_voice_panel(gfx::DrawList &list, const voice::Status &call) const
     {
@@ -1920,7 +2055,9 @@ class Discord final : public app::Concept
         list.line(x + 16, y + layout::voice_panel_h - 1, x + w - 16, y + layout::voice_panel_h - 1,
                   2, palette::divider);
 
-        const bool connected = call.phase == voice::Phase::connected;
+        const dc::Channel *room = call_channel();
+        const bool waiting = room && waiting_for_dm_peer(*room);
+        const bool connected = call.phase == voice::Phase::connected && !waiting;
         const bool failed = call.phase == voice::Phase::failed;
         const Color tone = connected ? palette::green
                            : failed  ? palette::red
@@ -1933,6 +2070,7 @@ class Discord final : public app::Concept
         }
         const char *title = connected ? T("Voice Connected")
                             : failed  ? T("Voice Disconnected")
+                            : waiting ? (room->call.ringing_peer ? T("Ringing…") : T("Calling…"))
                                       : T("Connecting");
         ui::text(list, fonts.semibold, title, x + 56, y + 44, 22, tone);
 
@@ -1974,15 +2112,22 @@ class Discord final : public app::Concept
     void draw_header(gfx::DrawList &list, const dc::Channel *open) const
     {
         const auto &fonts = context_.fonts;
+        const dc::Channel *dial = dial_target();
+        const bool view_call = open && open->type == 1 && open->id == snap_.voice_channel_id &&
+                               column_ == Column::messages;
         const ui::Hint hints[] = {
-            {ui::Button::cross, T("Open")},
+            {ui::Button::cross, view_call ? T("View call") : T("Open")},
             {ui::Button::circle, T("Back")},
             {ui::Button::l1, T("Server"), ui::Button::r1},
             {ui::Button::square, T("Message")},
             {ui::Button::options, T("Settings")},
-            {ui::Button::triangle, T("Leave Voice")},
+            {dial ? ui::Button::r2 : ui::Button::triangle,
+             dial ? (snap_.checking_dm == dial->id ? T("Calling…")
+                     : dial->call.message.empty()  ? T("Call")
+                                                   : T("Join call"))
+                  : T("Leave Voice")},
         };
-        const int hint_count = snap_.voice_channel_id.empty() ? 5 : 6;
+        const int hint_count = dial || !snap_.voice_channel_id.empty() ? 6 : 5;
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
         hint_layout.text_size = 20;
@@ -2158,6 +2303,9 @@ class Discord final : public app::Concept
             std::string what;
             switch (m.type)
             {
+            case 3:
+                what = T(" started a call.");
+                break;
             case 7:
                 what = T(" joined the server.");
                 break;
@@ -2710,6 +2858,9 @@ class Discord final : public app::Concept
     bool composing_ = false;
     bool confirm_logout_ = false;
     bool call_view_ = false; // the call screen replaces the chat while in a voice channel
+    ui::Dialog incoming_;
+    uint64_t incoming_revision_ = 0;
+    std::string incoming_channel_, incoming_message_, opened_dm_, requested_call_view_;
     int logout_focus_ = 0;
     std::string draft_;
     ui::Keyboard keys_;

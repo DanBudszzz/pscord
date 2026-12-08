@@ -22,7 +22,7 @@ struct JoinInfo
     std::string endpoint; // host[:port], without a scheme
     std::string token;
     std::string session_id;
-    std::string server_id; // guild id
+    std::string server_id; // guild ID for server voice, channel ID for private calls
     std::string channel_id;
     std::string user_id;
 };

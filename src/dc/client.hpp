@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "dc/direct_call.hpp"
 #include "dc/net/http_server.hpp"
 
 namespace dc
@@ -57,8 +58,10 @@ struct Channel
     bool unread = false;
     bool muted = false;
     int mentions = 0;
-    std::vector<VoiceUser> voice_users; // voice and stage channels
+    std::vector<VoiceUser> voice_users; // server voice, stage and active private calls
     std::vector<ForumPost> posts;       // forum and media channels
+    std::string peer_id;                // the other user in a one-to-one DM only
+    DirectCall call;
 };
 
 struct Role
@@ -233,6 +236,7 @@ struct Snapshot
     std::string voice_guild_id; // the call we are in, if any
     std::string voice_channel_id;
     bool voice_muted = false;
+    std::string checking_dm; // call eligibility request in flight for this DM
     Invite invite;
 };
 
@@ -256,6 +260,8 @@ class Client
     void open_post(const std::string &forum_id, const std::string &post_id);
     void send_message(const std::string &text);
     void join_voice(const std::string &guild_id, const std::string &channel_id);
+    void call_dm(const std::string &channel_id);
+    void respond_to_call(const std::string &channel_id, const std::string &message_id, bool answer);
     void leave_voice();
     void set_voice_muted(bool muted);
     void set_voice_deafened(bool deafened);
@@ -283,6 +289,7 @@ class Client
     void show_community_invite();
 
   private:
+    friend struct DirectCallFixture; // Offline gateway/transport integration tests.
     Client() = default;
     void run();
     bool login_with_qr();
@@ -303,6 +310,12 @@ class Client
     void mark_read(const std::string &channel_id, const std::string &message_id);
     void voice_state(const void *state, const std::string &guild_id);
     void maybe_start_voice();
+    void begin_voice(const std::string &guild, const std::string &channel);
+    void end_voice(bool send_leave);
+    void send_voice_state(const std::string &channel);
+    void apply_voice_flags(bool muted, bool deafened);
+    void call_event(const std::string &type, const void *data);
+    void call_error(const std::string &channel, const std::string &reason);
     void voice_watchdog();
     void remote_watchdog();
     void check_invite();
@@ -353,6 +366,8 @@ class Client
     std::string voice_armed_session_;
     std::chrono::steady_clock::time_point voice_wait_since_{}; // op 4 sent, engine not armed yet
     bool voice_wait_retried_ = false;
+    std::string dm_ring_peer_; // consumed once, when Discord acknowledges the new call
+    std::chrono::steady_clock::time_point dm_answer_by_{};
     bool voice_muted_ = false;
     bool voice_deafened_ = false;
     std::chrono::steady_clock::time_point remote_poll_at_{};
