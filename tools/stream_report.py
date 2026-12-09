@@ -281,18 +281,26 @@ def describe(r, firmware=None, scene="unknown", viewer="unobserved", baseline=No
         )
     if baseline is not None:
         prior_options = baseline.get("media_options") or baseline["requested"]
-        if r["build"] == "unknown" or baseline["build"] != r["build"] or options != prior_options:
+        if (
+            r["build"] == "unknown"
+            or baseline["build"] != r["build"]
+            or r["requested"] != baseline["requested"]
+            or options != prior_options
+        ):
             lines.append(
-                "Build or requested settings differ or are unknown; the comparison does not isolate firmware."
+                "Comparison withheld: build revision or capture settings differ or are unknown. These runs do not isolate firmware."
             )
-        missing = [
-            name for (name, ok), (_, here) in zip(checks(baseline), checks(r)) if ok and not here
-        ]
-        lines.append(
-            "First sender checkpoint present in baseline but missing here: "
-            + (missing[0] if missing else "none")
-            + ". Compare the same build, game, settings and observation interval."
-        )
+        else:
+            missing = [
+                name
+                for (name, ok), (_, here) in zip(checks(baseline), checks(r))
+                if ok and not here
+            ]
+            lines.append(
+                "First sender checkpoint present in baseline but missing here: "
+                + (missing[0] if missing else "none")
+                + ". Compare the same game, scene and observation interval."
+            )
     return "\n".join(lines)
 
 

@@ -135,6 +135,30 @@ class StreamReportTests(unittest.TestCase):
         r["recent"][0]["sent_idr"] = r["recent"][-1]["sent_idr"]
         self.assertIn("no fresh complete IDR", report.describe(r, viewer="loading"))
 
+    def test_unmatched_build_or_capture_request_cannot_name_a_firmware_divergence(self):
+        current = active()
+        current["media_options"] = dict(current["requested"])
+        for mismatch in (
+            "different revision",
+            "unknown revision",
+            "different request",
+            "different media options",
+        ):
+            base = active()
+            base["media_options"] = dict(base["requested"])
+            if mismatch == "different revision":
+                base["build"] = "def5678"
+            elif mismatch == "unknown revision":
+                base["build"] = "unknown"
+            elif mismatch == "different request":
+                base["requested"]["source"] = "whole_screen"
+            else:
+                base["media_options"]["width"] = 1920
+            with self.subTest(mismatch=mismatch):
+                text = report.describe(current, "13.60", "game", "loading", base)
+                self.assertIn("Comparison withheld", text)
+                self.assertNotIn("First sender checkpoint", text)
+
     def test_negotiated_dave_with_no_active_transition_is_not_proof_of_playback(self):
         r = active()
         r["recent"][-1]["dave_active"] = 0
