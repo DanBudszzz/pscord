@@ -4,8 +4,12 @@
 #include "dc/net/http.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
+#include <string_view>
 #include <vector>
 #include <strings.h>
 
@@ -65,23 +69,21 @@ bool split_url(const std::string &url, std::string &host, int &port, std::string
     return !host.empty() && port > 0;
 }
 
-Response request(const std::string &method, const std::string &url, const Headers &headers,
-                 const std::string &body)
+namespace
 {
-    Response res;
+std::string send_request(TlsStream &tls, const std::string &method, const std::string &url,
+                         const Headers &headers, const std::string &body, int timeout_ms)
+{
     std::string host;
     std::string path;
     int port = 443;
     if (!split_url(url, host, port, path))
     {
-        res.error = "bad url";
-        return res;
+        return "bad url";
     }
-    TlsStream tls;
-    if (!tls.connect(host, uint16_t(port)))
+    if (!tls.connect(host, uint16_t(port), timeout_ms))
     {
-        res.error = tls.error();
-        return res;
+        return tls.error().empty() ? "connect failed" : tls.error();
     }
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host +
                       "\r\nConnection: close\r\nAccept-Encoding: identity\r\n";
@@ -94,9 +96,197 @@ Response request(const std::string &method, const std::string &url, const Header
         req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
     req += "\r\n" + body;
-    if (!tls.write_all(req.data(), req.size()))
+    return tls.write_all(req.data(), req.size()) ? "" : "send failed";
+}
+
+// The budget is spent at the socket, including for headers, chunk sizes and trailers. A peer
+// sending one byte at a time also has a deadline independent of the per-read socket timeout.
+class BoundedInput
+{
+  public:
+    BoundedInput(TlsStream &tls, size_t limit, const std::atomic<bool> &cancelled)
+        : tls_(tls), remaining_(limit), cancelled_(cancelled)
     {
-        res.error = "send failed";
+    }
+
+    bool line(std::string &out, size_t limit)
+    {
+        out.clear();
+        while (refill())
+        {
+            const size_t lf = pending_.find('\n');
+            const size_t n = lf == std::string_view::npos ? pending_.size() : lf + 1;
+            if (n > limit - out.size())
+                return false;
+            out.append(pending_.data(), n);
+            pending_.remove_prefix(n);
+            if (lf != std::string_view::npos)
+            {
+                if (!out.ends_with("\r\n"))
+                    return false;
+                out.resize(out.size() - 2);
+                return out.find_first_of("\r\0", 0, 2) == std::string::npos;
+            }
+        }
+        return false;
+    }
+
+    bool append(std::string &out, size_t count)
+    {
+        if (count > remaining_ + pending_.size())
+            return false;
+        while (count > 0 && refill())
+        {
+            const size_t n = std::min(count, pending_.size());
+            out.append(pending_.data(), n);
+            pending_.remove_prefix(n);
+            count -= n;
+        }
+        return count == 0;
+    }
+
+    bool has_buffered_tail() const
+    {
+        return !pending_.empty();
+    }
+
+  private:
+    bool refill()
+    {
+        if (!pending_.empty())
+            return true;
+        if (remaining_ == 0 || cancelled_.load() || std::chrono::steady_clock::now() >= deadline_)
+            return false;
+        const long n = tls_.read(buffer_, std::min(sizeof(buffer_), remaining_));
+        if (n <= 0)
+            return false;
+        remaining_ -= size_t(n);
+        pending_ = {buffer_, size_t(n)};
+        return true;
+    }
+
+    TlsStream &tls_;
+    size_t remaining_;
+    const std::atomic<bool> &cancelled_;
+    const std::chrono::steady_clock::time_point deadline_ =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    char buffer_[8192];
+    std::string_view pending_;
+};
+
+bool equals_ci(std::string_view a, std::string_view b)
+{
+    return a.size() == b.size() && strncasecmp(a.data(), b.data(), b.size()) == 0;
+}
+
+bool number(std::string_view text, size_t &value, int base)
+{
+    if (text.empty())
+        return false;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value, base);
+    return result.ptr == end && result.ec == std::errc{};
+}
+
+template <class Field> bool fields(BoundedInput &input, Field field)
+{
+    size_t left = 16384;
+    std::string line;
+    while (input.line(line, left))
+    {
+        left -= line.size() + 2;
+        if (line.empty())
+            return true;
+        const std::string_view view(line);
+        const size_t colon = view.find(':');
+        if (colon == 0 || colon == view.npos || view.find_first_of(" \t") < colon)
+            return false;
+        auto value = view.substr(colon + 1);
+        const size_t first = value.find_first_not_of(" \t");
+        value = first == value.npos
+                    ? std::string_view{}
+                    : value.substr(first, value.find_last_not_of(" \t") - first + 1);
+        if (!field(view.substr(0, colon), value))
+            return false;
+    }
+    return false;
+}
+
+bool chunked_body(BoundedInput &input, std::string &out)
+{
+    std::string line;
+    while (input.line(line, 1024))
+    {
+        size_t count = 0;
+        if (!number(std::string_view(line).substr(0, line.find(';')), count, 16))
+            return false;
+        if (count == 0)
+            return fields(input, [](auto, auto) { return true; });
+        if (!input.append(out, count) || !input.line(line, 2) || !line.empty())
+            return false;
+    }
+    return false;
+}
+} // namespace
+
+Response get_bounded(const std::string &url, const Headers &headers, size_t max_wire_bytes,
+                     const std::atomic<bool> &cancelled)
+{
+    if (cancelled.load() || max_wire_bytes == 0)
+        return {0, {}, "check cancelled or over limit"};
+    TlsStream tls;
+    BoundedInput input(tls, max_wire_bytes, cancelled);
+    if (auto error = send_request(tls, "GET", url, headers, {}, 5000); !error.empty())
+        return {0, {}, std::move(error)};
+
+    std::string line;
+    size_t status = 0;
+    if (!input.line(line, 1024) ||
+        !(line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ")) || line.size() < 12 ||
+        (line.size() > 12 && line[12] != ' ') ||
+        !number(std::string_view(line).substr(9, 3), status, 10) || status < 100 || status > 599)
+        return {0, {}, "bad HTTP status"};
+    if (status != 200)
+        return {int(status), {}, {}};
+
+    std::optional<size_t> length;
+    bool chunked = false;
+    const auto framing = [&](std::string_view key, std::string_view value)
+    {
+        if (equals_ci(key, "Content-Length"))
+        {
+            size_t bytes = 0;
+            if (length || !number(value, bytes, 10))
+                return false;
+            length = bytes;
+        }
+        else if (equals_ci(key, "Transfer-Encoding"))
+        {
+            if (chunked || !equals_ci(value, "chunked"))
+                return false;
+            chunked = true;
+        }
+        else if (equals_ci(key, "Content-Range") ||
+                 (equals_ci(key, "Content-Encoding") && !equals_ci(value, "identity")))
+            return false;
+        return true;
+    };
+    std::string body;
+    if (!fields(input, framing) || length.has_value() == chunked ||
+        !(chunked ? chunked_body(input, body) : input.append(body, *length)) ||
+        input.has_buffered_tail() || cancelled.load())
+        return {0, {}, "incomplete or invalid HTTP reply"};
+    return {200, std::move(body), {}};
+}
+
+Response request(const std::string &method, const std::string &url, const Headers &headers,
+                 const std::string &body)
+{
+    Response res;
+    TlsStream tls;
+    res.error = send_request(tls, method, url, headers, body, 15000);
+    if (!res.error.empty())
+    {
         return res;
     }
 
