@@ -55,6 +55,16 @@ SPECIFIC = (
 )
 SCE_ASSETS = ("icon0.png", "pic0.dds", "pic1.dds", "snd0.at9")
 ROOT_BINARIES = {"eboot.bin", "sce_module/libc.prx"}
+# These are the integrations wired in this source profile. An edited JSON file alone
+# cannot turn a foreground-only ZIP into the two-component gameplay edition.
+FOREGROUND_FEATURES = {
+    "chat",
+    "server-voice",
+    "one-to-one-voice",
+    "app-activity",
+    "release-checks",
+    "paired-voice-controls",
+}
 EXECUTABLE_HEADERS = (b"\x7fELF", bytes.fromhex("4f153d1d"), bytes.fromhex("5415f5ee"))
 LEGACY_MARKERS = (
     b"/data/pldmgr/",
@@ -109,6 +119,22 @@ def profile(root):
         data["titleId"] == meta["titleId"] == "PPSA99190"
         and data["contentVersion"] == meta["contentVersion"],
         "Profile/version mismatch",
+    )
+    require(
+        isinstance(data.get("releaseTag"), str)
+        and re.fullmatch(
+            re.escape(meta["contentVersion"]) + r"-foreground\.[1-9][0-9]{0,8}",
+            data["releaseTag"],
+        ),
+        "Invalid foreground update tag",
+    )
+    features = data.get("features")
+    require(
+        isinstance(features, list)
+        and all(isinstance(f, str) for f in features)
+        and len(features) == len(FOREGROUND_FEATURES)
+        and set(features) == FOREGROUND_FEATURES,
+        "Manifest capabilities do not match the compiled foreground edition",
     )
     return data
 

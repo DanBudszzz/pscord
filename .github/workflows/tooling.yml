@@ -12,7 +12,7 @@ on:
     branches:
       - main
     tags:
-      - "[0-9][0-9].[0-9][0-9][0-9].[0-9][0-9][0-9]"
+      - "[0-9][0-9].[0-9][0-9][0-9].[0-9][0-9][0-9]-foreground.*"
   pull_request:
   workflow_dispatch:
     inputs:
@@ -39,6 +39,7 @@ jobs:
       attestations: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
       release: ${{ steps.version.outputs.release }}
       artifact: ${{ steps.label.outputs.artifact }}
     timeout-minutes: 90
@@ -59,7 +60,7 @@ jobs:
       - name: Install native toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-18 clang-format-18 clang-tidy-18 lld-18 make ninja-build ccache pkg-config tar unzip wget git libssl-dev libsodium-dev nlohmann-json3-dev
+          sudo apt-get install --yes clang-18 clang-format-18 clang-tidy-18 lld-18 make ninja-build ccache pkg-config tar unzip wget git libssl-dev libsodium-dev nlohmann-json3-dev ffmpeg
 
       - name: Restore dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -106,12 +107,12 @@ jobs:
         id: version
         shell: bash
         run: |
-          metadata=$(python3 -c 'import json; p=json.load(open("sce_sys/param.json")); print(p["titleId"], p["contentVersion"])')
-          read -r title_id content_version <<< "$metadata"
+          metadata=$(python3 -c 'import sys; sys.path.insert(0,"tools"); from foreground_package import profile, ROOT; p=profile(ROOT); print(p["titleId"],p["contentVersion"],p["releaseTag"])')
+          read -r title_id content_version release_tag <<< "$metadata"
           [[ $title_id =~ ^PPSA[0-9]{5}$ ]] || exit 2
           [[ $content_version =~ ^[0-9]{2}\.[0-9]{3}\.[0-9]{3}$ ]] || exit 2
-          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$content_version" ]]; then
-            echo "Release tag must exactly match param.json contentVersion: $content_version" >&2
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$release_tag" ]]; then
+            echo "Release tag must match the packaged foreground channel: $release_tag" >&2
             exit 2
           fi
           echo "TITLE_ID=$title_id" >> "$GITHUB_ENV"
@@ -122,6 +123,7 @@ jobs:
             release=true
           fi
           echo "version=$content_version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "Release this build: $release ($content_version)"
 
@@ -153,6 +155,9 @@ jobs:
       - name: Run host integration tests
         run: make test-integration
 
+      - name: Check opt-in phone controls over authenticated loopback TLS
+        run: REMOTE_SANITIZE=1 make test-foreground-remote
+
       - name: Verify Go Live sender reports against a loopback receiver
         run: make test-stream-sender
 
@@ -169,6 +174,9 @@ jobs:
 
       - name: Verify the foreground release profile and exact package inventory
         run: python3 tools/foreground_package.py verify "dist/$TITLE_ID.zip"
+
+      - name: Check independently decoded H.264 pictures after encrypted host replay
+        run: make test-stream-replay
 
       - name: Report compiler cache statistics
         if: always()
@@ -271,10 +279,11 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           FOLDER_ZIP: ${{ steps.package.outputs.folder_zip }}
           CHECKSUM: ${{ steps.package.outputs.checksum }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG=$VERSION
+          TAG=$RELEASE_TAG
           assets=("release/$FOLDER_ZIP" "release/$CHECKSUM")
           # The files of a release come from the run of its tag, once. A release without a
           # ZIP (notes written in advance, or a draft) gets them and keeps its title and
@@ -291,11 +300,14 @@ jobs:
               gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY"
             fi
           else
-            # Creates the version tag at the commit that was just built and tested.
-            gh release create "$VERSION" "${assets[@]}" \
+            # A deleted tag must not be re-created from this run.
+            notes="$RUNNER_TEMP/pscord-foreground-notes.md"
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/release/notes-$VERSION.md?ref=$GITHUB_SHA" > "$notes"
+            test -s "$notes"
+            gh release create "$TAG" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
+              --verify-tag \
               --prerelease --latest=false \
-              --notes "Foreground prerelease: chat, server voice, and one-to-one calls while PSCord is open. Open a friend's DM and press R2 to call. No background game streaming or phone remote. PS5 playback requires hardware verification." \
+              --notes-file "$notes" \
               --title "PSCord $VERSION — Foreground prerelease"
           fi

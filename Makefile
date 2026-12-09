@@ -49,6 +49,7 @@ HOST_TEST_CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
 	-ffunction-sections -fdata-sections
 HOST_TEST_LDFLAGS ?= -Wl,--gc-sections
 GTEST_ARGS ?=
+ASAN_OPTIONS ?= detect_leaks=1
 BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 2)
 USE_CCACHE ?= 1
 export BUILD_JOBS USE_CCACHE
@@ -84,7 +85,13 @@ test-deps:
 	@printf '%s\n' '==> [test-deps] Fetching the pinned host-only GoogleTest source'
 	@bash tools/setup-test-dependencies.sh >/dev/null
 
-.PHONY: test-direct-calls test-stream-sender
+.PHONY: test-direct-calls test-stream-sender test-stream-replay test-foreground-remote
+test-stream-replay:
+	@python3 tools/verify_stream_replay.py
+
+test-foreground-remote:
+	@bash tools/test-foreground-remote.sh
+
 test-stream-sender:
 	@bash tools/test-stream-sender.sh
 
@@ -94,7 +101,7 @@ test-direct-calls:
 test-unit: test-direct-calls
 	@bash tools/build-tests.sh
 	@printf '%s\n' '==> [test-unit] Running host-native GoogleTest application tests'
-	@ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=tests/unit/lsan.supp \
+	@ASAN_OPTIONS="$(ASAN_OPTIONS)" LSAN_OPTIONS=suppressions=tests/unit/lsan.supp \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 		$(HOST_UNIT_TEST) --gtest_brief=1 $(GTEST_ARGS)
 

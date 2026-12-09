@@ -130,6 +130,10 @@ class InputTracker
 {
   public:
     InputFrame update(std::span<const PadSample> samples, std::uint64_t now_us);
+    bool has_focus() const
+    {
+        return usable_;
+    }
 
     void set_settings(const InputSettings &settings)
     {

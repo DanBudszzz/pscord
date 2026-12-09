@@ -1,8 +1,9 @@
 {
   "edition": "foreground",
   "channel": "prerelease",
-  "contentVersion": "01.000.034",
+  "contentVersion": "01.000.035",
+  "releaseTag": "01.000.035-foreground.1",
   "titleId": "PPSA99190",
-  "features": ["chat", "server-voice", "one-to-one-voice"],
+  "features": ["chat", "server-voice", "one-to-one-voice", "app-activity", "release-checks", "paired-voice-controls"],
   "signIn": "discord-qr"
 }

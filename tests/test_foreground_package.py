@@ -95,6 +95,10 @@ class ForegroundPackageTests(unittest.TestCase):
                 "src/voice/engine.cpp",
                 "src/voice/mic.cpp",
                 "src/foreground/services.cpp",
+                "src/foreground/release_check.cpp",
+                "src/foreground/remote_control.cpp",
+                "src/foreground/voice_remote.cpp",
+                "src/dc/foreground_activity.cpp",
             }
             <= files
         )
@@ -111,6 +115,8 @@ class ForegroundPackageTests(unittest.TestCase):
         )
         workflow = (ROOT / ".github/workflows/tooling.yml").read_text()
         self.assertIn("run: make app-foreground\n", workflow)
+        self.assertIn('gh release create "$TAG"', workflow)
+        self.assertIn("TAG=$RELEASE_TAG", workflow)
         builder = (ROOT / "tools/build-foreground.sh").read_text()
         self.assertNotIn("build-bg-voice.sh", builder)
         self.assertIn('foreground_package.py" verify', builder)
@@ -128,7 +134,11 @@ class ForegroundPackageTests(unittest.TestCase):
                 "edition": "foreground",
                 "channel": "prerelease",
                 "contentVersion": "01.000.034",
+                "releaseTag": "01.000.034-foreground.1",
                 "titleId": "PPSA99190",
+                "features": json.loads((ROOT / "release/foreground.json").read_text())[
+                    "features"
+                ],
             }
             for n in ("release", "sce_sys", "assets", "runtime"):
                 (root / n).mkdir()
@@ -164,6 +174,35 @@ class ForegroundPackageTests(unittest.TestCase):
             ):
                 with self.subTest(names=list(bad)), self.assertRaises(ValueError):
                     fg.verify(bundle(bad), root)
+            for tag in (
+                "01.000.034",
+                "01.000.033-foreground.1",
+                "01.000.034-foreground.0",
+            ):
+                (root / "release/foreground.json").write_text(
+                    json.dumps(data | {"releaseTag": tag})
+                )
+                with (
+                    self.subTest(tag=tag),
+                    self.assertRaisesRegex(ValueError, "update tag"),
+                ):
+                    fg.profile(root)
+
+    def test_foreground_cannot_advertise_gameplay_or_background_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "release").mkdir()
+            (root / "sce_sys").mkdir()
+            data = json.loads((ROOT / "release/foreground.json").read_text())
+            (root / "sce_sys/param.json").write_text(json.dumps(data))
+            for extra in ("go-live", "background-voice", data["features"][0]):
+                manifest = data | {"features": [*data["features"], extra]}
+                (root / "release/foreground.json").write_text(json.dumps(manifest))
+                with (
+                    self.subTest(extra=extra),
+                    self.assertRaisesRegex(ValueError, "capabilities"),
+                ):
+                    fg.profile(root)
 
 
 if __name__ == "__main__":

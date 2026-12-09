@@ -15,6 +15,8 @@
 #include "core/input.hpp"
 #include "core/save_file.hpp"
 #include "core/edition.hpp"
+#include "foreground/release_check.hpp"
+#include "foreground/voice_remote.hpp"
 #include "core/settings.hpp"
 #include "core/version.hpp"
 #include "demo/catalog.hpp"
@@ -253,7 +255,16 @@ int main()
     dc::Client::instance().start(std::string(kAssets) + "/cacert.pem",
                                  std::string(kDataRoot) + "/session.txt",
                                  dc::edition::foreground ? "" : "/data/ps5discord/token.txt");
-    if constexpr (!dc::edition::foreground)
+    if constexpr (dc::edition::foreground)
+    {
+        std::string manifest;
+        save::read_file("/app0/edition.json", &manifest, 8192);
+        auto &releases = dc::foreground::ReleaseCheck::instance();
+        releases.configure(version, manifest);
+        if (shell.settings().check_updates_on_launch)
+            releases.request();
+    }
+    else
     {
         dc::Client::instance().start_web(8090);
         dc::Client::instance().set_stream_screen(shell.settings().stream_screen);
@@ -310,23 +321,39 @@ int main()
     int fps_frames = 0;
     PadSample samples[64];
     gfx::Canvas capture;
+    bool sharing_activity = false;
     std::int64_t last_frame_start = sys::monotonic_us();
     for (;;)
     {
         const std::int64_t now = sys::monotonic_us();
         // Animation time is start-to-start (one full frame), not the gap
         // between the previous swap returning and this frame beginning.
-        float dt = frames == 0 ? 1.0f / 60.0f : static_cast<float>(now - last_frame_start) / 1e6f;
+        const auto elapsed = now - last_frame_start;
+        float dt = frames == 0 ? 1.0f / 60.0f : static_cast<float>(elapsed) / 1e6f;
         last_frame_start = now;
         if (dt > 0.05f)
             dt = 0.05f; // a hitch must not teleport the animations
         const std::size_t count = pad.read(samples);
         InputFrame input = tracker.update(std::span<const PadSample>(samples, count),
                                           static_cast<std::uint64_t>(now));
+        // The OS can suspend the entire title before a pad-loss event is delivered.
+        const bool lost_focus = input.focus_lost || (frames != 0 && elapsed > 3000000);
         if (tour)
             input = tour->step(dt);
+        if constexpr (dc::edition::foreground)
+            input.focus_lost = lost_focus;
 
         shell.update(input, dt);
+        if constexpr (dc::edition::foreground)
+        {
+            const bool share = shell.settings().share_app_activity && tracker.has_focus() &&
+                               !lost_focus && !quit_requested;
+            if (sharing_activity != share)
+            {
+                dc::Client::instance().set_foreground_activity(share);
+                sharing_activity = share;
+            }
+        }
         if (shell.take_settings_changed())
         {
             const Settings &settings = shell.settings();
@@ -391,6 +418,11 @@ int main()
             sys::log("[HUI] fatal: swap failed frame=%llu error=%s",
                      static_cast<unsigned long long>(frames),
                      ps5::egl_error_name(display.last_error()));
+            if constexpr (dc::edition::foreground)
+            {
+                dc::Client::instance().set_foreground_activity(false);
+                dc::foreground::VoiceRemote::instance().stop();
+            }
             sys::park();
         }
         ++frames;
@@ -445,6 +477,8 @@ int main()
             collect_wait += static_cast<double>(frame_ms) / 1000.0;
         if (update::Updater::instance().take_restart())
         {
+            if constexpr (dc::edition::foreground)
+                dc::foreground::VoiceRemote::instance().stop();
             pad.close();
             sys::restart();
         }
@@ -457,6 +491,8 @@ int main()
                 sys::log("[HUI] closing: %s",
                          quit_requested ? "quit requested" : "tour evidence window over");
                 pad.close();
+                if constexpr (dc::edition::foreground)
+                    dc::foreground::VoiceRemote::instance().stop();
                 sys::quit();
             }
         }

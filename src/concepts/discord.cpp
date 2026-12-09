@@ -9,6 +9,8 @@
 #include "dc/client.hpp"
 #include "core/version.hpp"
 #include "core/edition.hpp"
+#include "foreground/release_check.hpp"
+#include "foreground/voice_remote.hpp"
 #include "i18n/i18n.hpp"
 #include "update/updater.hpp"
 #include "voice/bg_client.hpp"
@@ -463,6 +465,20 @@ class Discord final : public app::Concept
         images_.update();
         if (dc::Client::instance().snapshot_if_newer(snap_.revision, snap_))
             refresh();
+        if constexpr (dc::edition::foreground)
+        {
+            const bool revoke =
+                remote_owned_ && (input.focus_lost || snap_.state != dc::State::ready ||
+                                  snap_.session_generation != remote_generation_);
+            if (revoke)
+            {
+                dc::foreground::VoiceRemote::instance().stop();
+                remote_owned_ = false;
+            }
+            sync_integrations(revoke || input.focus_lost);
+            if (input.focus_lost)
+                return; // Ignore buttons accumulated before interception.
+        }
 
         update::Updater &updater = update::Updater::instance();
         if (updater.blocking())
@@ -514,6 +530,9 @@ class Discord final : public app::Concept
         if (settings_open_)
         {
             update_settings(input, feedback);
+            if constexpr (dc::edition::foreground)
+                if (input.pressed || input.nav != Direction::none)
+                    sync_integrations(true);
             return;
         }
         if (input.is_pressed(Action::menu))
@@ -812,6 +831,12 @@ class Discord final : public app::Concept
         {
             confirm_logout_ = false;
             settings_open_ = false;
+            if constexpr (dc::edition::foreground)
+            {
+                if (remote_owned_)
+                    dc::foreground::VoiceRemote::instance().stop();
+                remote_owned_ = false;
+            }
             dc::Client::instance().logout();
             feedback.play(audio::Cue::select);
         }
@@ -1494,7 +1519,7 @@ class Discord final : public app::Concept
     static const char *section_name(Section section)
     {
         if (dc::edition::foreground && section == Section::streaming)
-            return T("Edition");
+            return T("Integrations");
         constexpr const char *kNames[] = {"My Account", "Sound & Controls", "Streaming", "About",
                                           "Log Out"};
         return T(kNames[static_cast<int>(section)]);
@@ -1505,7 +1530,7 @@ class Discord final : public app::Concept
         if (section == Section::sound)
             return 4;
         if (section == Section::streaming)
-            return dc::edition::foreground ? 0 : 2;
+            return dc::edition::foreground ? 4 : 2;
         if (section == Section::about)
             return 2;
         return 0;
@@ -1517,6 +1542,45 @@ class Discord final : public app::Concept
         const Section section = static_cast<Section>(settings_section_);
         if (section == Section::streaming)
         {
+            if constexpr (dc::edition::foreground)
+            {
+                if (row == 0)
+                    settings.share_app_activity = !settings.share_app_activity;
+                else if (row == 1)
+                    settings.check_updates_on_launch = !settings.check_updates_on_launch;
+                else if (row == 2)
+                {
+                    const bool started = dc::foreground::ReleaseCheck::instance().request();
+                    const auto phase = dc::foreground::ReleaseCheck::instance().status().phase;
+                    if (!started && (phase == dc::foreground::CheckPhase::current ||
+                                     phase == dc::foreground::CheckPhase::newer))
+                        release_notice_until_ = clock_ + 2.5f;
+                    feedback.play(started ? audio::Cue::select : audio::Cue::error);
+                    return;
+                }
+                else if (row == 3)
+                {
+                    auto &remote = dc::foreground::VoiceRemote::instance();
+                    const auto phase = remote.status().phase;
+                    if (phase == dc::foreground::RemotePhase::pairing ||
+                        phase == dc::foreground::RemotePhase::connected)
+                    {
+                        remote.stop();
+                        remote_owned_ = false;
+                    }
+                    else
+                    {
+                        remote_owned_ = true;
+                        remote_generation_ = snap_.session_generation;
+                        remote.start();
+                    }
+                    feedback.play(audio::Cue::select);
+                    return;
+                }
+                context_.settings_changed = true;
+                feedback.play(audio::Cue::toggle);
+                return;
+            }
             if (row == 0)
             {
                 settings.stream_screen = step == 0 ? !settings.stream_screen : step > 0;
@@ -1593,7 +1657,8 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::modal_close);
         }
         else if (input.is_pressed(Action::back) ||
-                 (input.nav == Direction::left && section != Section::streaming &&
+                 (input.nav == Direction::left &&
+                  (section != Section::streaming || dc::edition::foreground) &&
                   (section != Section::sound || settings_row_ != 0)))
         {
             settings_content_ = false;
@@ -1612,7 +1677,8 @@ class Discord final : public app::Concept
             }
             change_setting(settings_row_, 0, feedback);
         }
-        else if ((section == Section::sound || section == Section::streaming) &&
+        else if ((section == Section::sound ||
+                  (section == Section::streaming && !dc::edition::foreground)) &&
                  (input.nav == Direction::left || input.nav == Direction::right))
         {
             int step = 0;
@@ -1753,12 +1819,7 @@ class Discord final : public app::Concept
         {
             if constexpr (dc::edition::foreground)
             {
-                ui::text(over, fonts.semibold, T("Foreground prerelease"), x, y + 36, 28,
-                         palette::header);
-                ui::text(over, fonts.regular, T("Chat and voice calls run while PSCord is open."),
-                         x, y + 90, 24, palette::normal);
-                ui::text(over, fonts.regular, T("Game streaming is not available in this edition."),
-                         x, y + 134, 22, palette::muted);
+                draw_integrations(over, x, y, w);
                 break;
             }
             const Rect source{x, y, w, 72};
@@ -1838,6 +1899,145 @@ class Discord final : public app::Concept
         }
         default:
             break;
+        }
+    }
+
+    void sync_integrations(bool force = false)
+    {
+        using namespace dc::foreground;
+        const bool page = settings_open_ &&
+                          static_cast<Section>(settings_section_) == Section::streaming &&
+                          snap_.state == dc::State::ready && !incoming_.visible() && !show_invite();
+        const bool phone_row = page && settings_content_ && settings_row_ == 3;
+        if (!phone_row && remote_owned_ && remote_status_.phase != RemotePhase::connected)
+        {
+            const auto phase = VoiceRemote::instance().status().phase;
+            if (phase != RemotePhase::connected)
+            {
+                VoiceRemote::instance().stop();
+                remote_owned_ = false;
+            }
+        }
+        if (!page)
+        {
+            integration_qr_value_.clear();
+            integration_qr_.clear();
+            integration_qr_size_ = 0;
+            remote_status_.pairing_uri.clear();
+            next_integration_sample_ = 0;
+            return;
+        }
+        if (!force && clock_ < next_integration_sample_)
+            return;
+        next_integration_sample_ = clock_ + 0.25f;
+        release_status_ = ReleaseCheck::instance().status();
+        remote_status_ = VoiceRemote::instance().status();
+        if (remote_status_.phase == RemotePhase::off || remote_status_.phase == RemotePhase::failed)
+            remote_owned_ = false;
+        if (!phone_row || remote_status_.phase != RemotePhase::pairing)
+            remote_status_.pairing_uri.clear();
+        std::string value;
+        if (phone_row)
+            value = remote_status_.pairing_uri;
+        if (settings_content_ && settings_row_ == 2 && release_status_.phase == CheckPhase::newer)
+            value = release_status_.release_page;
+        if (value != integration_qr_value_)
+        {
+            integration_qr_value_ = std::move(value);
+            if (integration_qr_value_.empty())
+            {
+                integration_qr_.clear();
+                integration_qr_size_ = 0;
+            }
+            else
+                integration_qr_ = encode_qr(integration_qr_value_, integration_qr_size_);
+        }
+    }
+
+    const char *activity_detail() const
+    {
+        if (!context_.settings.share_app_activity)
+            return T("Share that you are using PSCord while it is open.");
+        switch (dc::Client::instance().foreground_activity_feedback())
+        {
+        case dc::ActivityFeedback::private_session:
+            return T("Hidden by your Discord visibility settings.");
+        case dc::ActivityFeedback::occupied:
+            return T("Discord is using this activity slot.");
+        case dc::ActivityFeedback::submitted:
+            return T("PSCord activity sent for this session.");
+        case dc::ActivityFeedback::pending:
+            return T("Sending activity to Discord…");
+        default:
+            return T("Waiting for Discord to confirm session visibility.");
+        }
+    }
+
+    void draw_integrations(gfx::DrawList &list, float x, float y, float w) const
+    {
+        using namespace dc::foreground;
+        const auto &fonts = context_.fonts;
+        const auto &cfg = context_.settings;
+        auto row = [&](int i, const char *title, const std::string &body, bool toggle, bool on)
+        {
+            const Rect r{x, y + i * 92.0f, w, 82};
+            label(list, fonts.semibold, title, r.x + 8, r.y + 30, 24, palette::header,
+                  r.w - (toggle ? 96 : 16));
+            label(list, fonts.regular, body, r.x + 8, r.y + 61, 20, palette::muted,
+                  r.w - (toggle ? 96 : 16));
+            if (toggle)
+                draw_switch(list, r.x + r.w - 8, r.cy(), on);
+            list.line(r.x, r.y + r.h, r.x + r.w, r.y + r.h, 2, palette::divider);
+            if (settings_content_ && settings_row_ == i)
+                draw_focus_ring(list, r, 6);
+        };
+        row(0, T("Show PSCord activity"), activity_detail(), true, cfg.share_app_activity);
+        row(1, T("Check for updates at launch"),
+            T("Check this edition’s GitHub releases when PSCord opens."), true,
+            cfg.check_updates_on_launch);
+        const std::string check_detail =
+            clock_ < release_notice_until_    ? T("You can check once every five minutes.")
+            : release_status_.message.empty() ? T("Check now for a newer foreground build.")
+                                              : release_status_.message;
+        row(2,
+            release_status_.phase == CheckPhase::checking ? T("Checking for updates…")
+                                                          : T("Check for updates"),
+            check_detail, false, false);
+        const auto phase = remote_status_.phase;
+        row(3,
+            phase == RemotePhase::connected ? T("Disconnect phone")
+            : phase == RemotePhase::pairing ? T("Cancel pairing")
+                                            : T("Pair phone"),
+            remote_status_.message.empty() ? T("Control voice while PSCord is open.")
+                                           : remote_status_.message,
+            false, false);
+        const float top = y + 4 * 92 + 26;
+        if (!settings_content_)
+        {
+            ui::text(list, fonts.regular,
+                     T("These integrations are available while PSCord is open."), x + 8, top + 34,
+                     21, palette::muted);
+            return;
+        }
+        if (settings_row_ == 2 && release_status_.phase == CheckPhase::newer &&
+            integration_qr_size_ > 0)
+        {
+            ui::text(list, fonts.semibold, T("Open the release on your phone"), x + 8, top + 40, 25,
+                     palette::header);
+            ui::paragraph(list, fonts.regular,
+                          T("Scan for release notes and the app ZIP. Installation is manual."),
+                          x + 8, top + 90, 22, w - 285, 30, palette::normal, 3);
+            draw_qr(list, integration_qr_, integration_qr_size_, {x + w - 234, top, 232, 232}, 20);
+        }
+        else if (settings_row_ == 3 && phase == RemotePhase::pairing && integration_qr_size_ > 0)
+        {
+            ui::text(list, fonts.semibold, T("Pair your phone"), x + 8, top + 40, 25,
+                     palette::header);
+            ui::paragraph(list, fonts.regular,
+                          T("On the same Wi-Fi, run pscord_phone.py. Scan this code as text and "
+                            "paste it at the prompt. Keep this row open until paired."),
+                          x + 8, top + 88, 22, w - 305, 30, palette::normal, 5);
+            draw_qr(list, integration_qr_, integration_qr_size_, {x + w - 268, top, 264, 264}, 20);
         }
     }
 
@@ -2889,6 +3089,15 @@ class Discord final : public app::Concept
     bool confirm_logout_ = false;
     bool call_view_ = false; // the call screen replaces the chat while in a voice channel
     ui::Dialog incoming_;
+    dc::foreground::CheckStatus release_status_{};
+    dc::foreground::RemoteStatus remote_status_{};
+    bool remote_owned_ = false;
+    std::uint64_t remote_generation_ = 0;
+    float next_integration_sample_ = 0;
+    float release_notice_until_ = 0;
+    std::string integration_qr_value_;
+    std::vector<bool> integration_qr_;
+    int integration_qr_size_ = 0;
     uint64_t incoming_revision_ = 0;
     std::string incoming_channel_, incoming_message_, opened_dm_, requested_call_view_;
     int logout_focus_ = 0;
