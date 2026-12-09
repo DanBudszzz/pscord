@@ -6,6 +6,8 @@ SPDX-License-Identifier: MIT
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -18,6 +20,33 @@ spec.loader.exec_module(fg)
 
 
 class ForegroundPackageTests(unittest.TestCase):
+    def test_foreground_logger_needs_only_application_stdout(self):
+        # Link the real logger with no console debug service or test double.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "app-log"
+            subprocess.run(
+                [
+                    os.environ.get("HOST_CXX", "clang++"),
+                    "-std=c++20",
+                    "-DPSCORD_FOREGROUND_ONLY=1",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-Wl,--gc-sections",
+                    "-I",
+                    str(ROOT / "src"),
+                    str(ROOT / "src/platform/ps5/system.cpp"),
+                    "-x",
+                    "c++",
+                    "-",
+                    "-o",
+                    str(exe),
+                ],
+                input='#include "platform/ps5/system.hpp"\nint main() { hui::sys::log("call state %d", 34); }\n',
+                text=True,
+                check=True,
+            )
+            self.assertEqual(subprocess.check_output([exe], text=True), "call state 34\n")
+
     def test_compilation_and_ci_select_the_foreground_application(self):
         files = set(fg.sources())
         self.assertTrue(

@@ -134,14 +134,9 @@ def verify_link(image, inventory):
     forbidden = re.compile(
         r"^(?:ptrace|ktrace|kernel_(?:copyin|copyout|read|write|set_ucred)\w*|sceKernelDebug\w*)$"
     )
-    require(
-        not any(
-            forbidden.fullmatch(l.split()[-1].split("@")[0])
-            for l in symbols.splitlines()
-            if l.split()
-        ),
-        "Unexpected cross-process import in foreground executable",
-    )
+    imports = {line.split()[-1].split("@")[0] for line in symbols.splitlines() if line.split()}
+    rejected = sorted(name for name in imports if forbidden.fullmatch(name))
+    require(not rejected, "Unexpected imports in foreground executable: " + ", ".join(rejected))
 
 
 def verify(path, root=ROOT):
