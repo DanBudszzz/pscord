@@ -1,0 +1,102 @@
+"""PSCord - Check foreground input selection and the shipped archive contract.
+Copyright (C) 2026 Desstann
+SPDX-License-Identifier: MIT
+"""
+
+import hashlib
+import importlib.util
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("fgpkg", ROOT / "tools/foreground_package.py")
+fg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fg)
+
+
+class ForegroundPackageTests(unittest.TestCase):
+    def test_compilation_and_ci_select_the_foreground_application(self):
+        files = set(fg.sources())
+        self.assertTrue(
+            {
+                "src/main.cpp",
+                "src/dc/client.cpp",
+                "src/voice/engine.cpp",
+                "src/voice/mic.cpp",
+                "src/foreground/services.cpp",
+            }
+            <= files
+        )
+        self.assertFalse(any("/gamebase/" in f or "/stream/" in f for f in files))
+        self.assertFalse(
+            {
+                "src/voice/bg_client.cpp",
+                "src/voice/autostart.cpp",
+                "src/dc/presence.cpp",
+                "src/update/updater.cpp",
+                "src/dc/net/http_server.cpp",
+            }
+            & files
+        )
+        workflow = (ROOT / ".github/workflows/tooling.yml").read_text()
+        self.assertIn("run: make app-foreground\n", workflow)
+        builder = (ROOT / "tools/build-foreground.sh").read_text()
+        self.assertNotIn("build-bg-voice.sh", builder)
+        self.assertIn('foreground_package.py" verify', builder)
+
+    def test_only_selected_assets_are_staged(self):
+        assets = fg.asset_inputs(ROOT)
+        self.assertIn("assets/cacert.pem", assets)
+        self.assertIn("assets/fonts/inter-regular.huifont", assets)
+        self.assertFalse(any(p.endswith((".elf", ".prx", ".sprx")) for p in assets))
+
+    def test_archive_checks_native_files_runtime_and_resource_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = {
+                "edition": "foreground",
+                "channel": "prerelease",
+                "contentVersion": "01.000.034",
+                "titleId": "PPSA99190",
+            }
+            for n in ("release", "sce_sys", "assets", "runtime"):
+                (root / n).mkdir()
+            (root / "release/foreground.json").write_text(json.dumps(data))
+            (root / "sce_sys/param.json").write_text(json.dumps(data))
+            (root / "assets/cacert.pem").write_text("fixture trust data")
+            runtime = b"sample runtime"
+            (root / "runtime/libc.prx.sha256").write_text(
+                hashlib.sha256(runtime).hexdigest() + " *libc.prx\n"
+            )
+            normal = {
+                "edition.json": (root / "release/foreground.json").read_bytes(),
+                "sce_sys/param.json": (root / "sce_sys/param.json").read_bytes(),
+                "assets/cacert.pem": b"fixture trust data",
+                "sce_module/libc.prx": runtime,
+                "eboot.bin": bytes.fromhex("4f153d1d") + b"\x00" * 5000,
+            }
+
+            def bundle(extra):
+                f = root / "sample.zip"
+                with zipfile.ZipFile(f, "w") as z:
+                    for name, body in (normal | extra).items():
+                        z.writestr("PPSA99190/" + name, body)
+                return f
+
+            self.assertEqual(fg.verify(bundle({}), root)["edition"], "foreground")
+            for bad in (
+                {"payload/addon.elf": b"x"},
+                {"assets/extra.sprx": b"x"},
+                {"sce_module/libc.prx": b"mismatch"},
+                {"assets/cacert.pem": b"changed"},
+                {"eboot.bin": normal["eboot.bin"] + b"/payload/bg-voice.elf"},
+            ):
+                with self.subTest(names=list(bad)), self.assertRaises(ValueError):
+                    fg.verify(bundle(bad), root)
+
+
+if __name__ == "__main__":
+    unittest.main()

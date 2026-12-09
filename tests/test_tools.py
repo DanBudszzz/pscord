@@ -185,7 +185,7 @@ class ToolTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/tooling.yml").read_text(encoding="utf-8")
         self.assertNotIn("ffpfsc", workflow.lower())
         self.assertNotIn("mkpfs", workflow.lower())
-        self.assertIn("run: make app", workflow)
+        self.assertIn("run: make app-foreground\n", workflow)
         self.assertIn('sha256sum "$TITLE_ID.zip" > SHA256SUMS', workflow)
         self.assertIn('assets=("release/$FOLDER_ZIP" "release/$CHECKSUM")', workflow)
         # The ZIP is attested (signed provenance) once final, before the upload.
@@ -209,7 +209,7 @@ class ToolTests(unittest.TestCase):
 
         # No image is built: no target, no build mode, no script branch, no tooling.
         gone = ("ffpkg", "ffpfsc", "exfat", "ufs2tool", "mkpfs")
-        for name in ("Makefile", "tools/build.sh", "build.ps1",
+        for name in ("Makefile", "tools/build-foreground.sh",
                      ".github/workflows/tooling.yml"):
             text = (ROOT / name).read_text(encoding="utf-8").lower()
             for word in gone:
@@ -217,7 +217,8 @@ class ToolTests(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertNotIn("\npackages:", makefile)
         self.assertNotIn("DEPLOY_FORMAT", makefile)
-        self.assertNotIn("OutputFormat", (ROOT / "build.ps1").read_text(encoding="utf-8"))
+        if (ROOT / "build.ps1").is_file():
+            self.assertNotIn("OutputFormat", (ROOT / "build.ps1").read_text(encoding="utf-8"))
         for name in ("setup-packaging-dependencies.sh", "setup-ffpkg-tooling.ps1",
                      "setup-mkpfs-tooling.ps1", "pack-exfat.py"):
             self.assertFalse((ROOT / "tools" / name).exists(), name)
@@ -249,13 +250,13 @@ class ToolTests(unittest.TestCase):
         self.assertIn('echo "artifact=pscord-$GITHUB_SHA" >> "$GITHUB_OUTPUT"', workflow)
         # A contributor's code is never built with write access or secrets.
         self.assertNotIn("pull_request_target:", workflow)
-        build = (ROOT / "tools/build.sh").read_text(encoding="utf-8")
+        build = (ROOT / "tools/build-foreground.sh").read_text(encoding="utf-8")
         self.assertIn('> "$app/build-label.txt"', build)
         self.assertIn("{1,40}$", build)
         self.assertLess(build.index("BUILD_LABEL must be"), build.index("ninja_run\n\napp="))
 
     def test_build_label_is_checked_before_anything_is_built(self):
-        build = (ROOT / "tools/build.sh").read_text(encoding="utf-8")
+        build = (ROOT / "tools/build-foreground.sh").read_text(encoding="utf-8")
         start = build.index("if [[ -n ${BUILD_LABEL:-} ]]; then")
         check = build[start : build.index("\nfi\n", start) + 4]
         cases = {

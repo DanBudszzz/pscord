@@ -165,7 +165,10 @@ jobs:
       # The ZIP is the one release format: in-app updates and ProsperoStore install from
       # it. No compressed image is built or published here.
       - name: Build the release folder and ZIP
-        run: make app
+        run: make app-foreground
+
+      - name: Verify the foreground release profile and exact package inventory
+        run: python3 tools/foreground_package.py verify "dist/$TITLE_ID.zip"
 
       - name: Report compiler cache statistics
         if: always()
@@ -292,6 +295,7 @@ jobs:
             gh release create "$VERSION" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
-              --generate-notes \
-              --title "PSCord $VERSION"
+              --prerelease --latest=false \
+              --notes "Foreground prerelease: chat, server voice, and one-to-one calls while PSCord is open. Open a friend's DM and press R2 to call. No background game streaming or phone remote. PS5 playback requires hardware verification." \
+              --title "PSCord $VERSION — Foreground prerelease"
           fi

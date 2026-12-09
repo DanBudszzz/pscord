@@ -20,3 +20,36 @@ tooling/prospero-clang18 text eol=lf
 *.at9 binary
 *.prx binary
 *.bin binary
+
+# Foreground source exports omit native components that are not part of this edition.
+/payload export-ignore
+/inject export-ignore
+/src/gamebase export-ignore
+/src/stream/stream_avcap.c export-ignore
+/src/stream/stream_avcap.h export-ignore
+/src/voice/autostart.cpp export-ignore
+/src/voice/bg_client.cpp export-ignore
+/src/dc/presence.cpp export-ignore
+/src/dc/presence_gateway.cpp export-ignore
+/src/dc/net/http_server.cpp export-ignore
+/src/dc/web_page.hpp export-ignore
+/src/update/updater.cpp export-ignore
+/assets/ampr export-ignore
+/tools/build.sh export-ignore
+/tools/build-bg-voice.sh export-ignore
+/tools/build-gamebase-cave.sh export-ignore
+/tools/autostart.sh export-ignore
+/tools/pc-convert.sh export-ignore
+/tools/test-stream-sender.sh export-ignore
+/build.ps1 export-ignore
+/docs/GAMEBASE*.md export-ignore
+/docs/PARTY_DAEMON_BG_VOICE.md export-ignore
+/docs/LPZ_FRAMEGEN.md export-ignore
+/docs/BACKGROUND.md export-ignore
+/docs/PRESENCE.md export-ignore
+/docs/REMOTE.md export-ignore
+/tests/unit/hbc_patch_test.cpp export-ignore
+/tests/unit/gamebase_web_test.cpp export-ignore
+/tests/unit/autostart_test.cpp export-ignore
+/tests/unit/stream_target_test.cpp export-ignore
+/tests/stream_sender.cpp export-ignore

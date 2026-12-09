@@ -144,9 +144,11 @@ $(DAVE_ARCHIVE): tools/build-dave.sh $(wildcard tools/dave-overlay/*.cpp tools/d
 
 dave: $(DAVE_ARCHIVE)
 
-app: $(RUNTIME) opengl $(DAVE_ARCHIVE)
-	@printf '%s\n' '==> [app] Compiling, linking, signing, and assembling the app folder'
-	@bash tools/build.sh Folder
+.PHONY: app-foreground
+app: app-foreground
+app-foreground: $(RUNTIME) opengl $(DAVE_ARCHIVE)
+	@printf '%s\n' '==> [app] Building the foreground prerelease app folder'
+	@bash tools/build-foreground.sh Folder
 
 deploy:
 	@printf '%s\n' '==> [deploy] Building and publishing the app folder over FTP'
