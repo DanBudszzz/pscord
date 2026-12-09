@@ -104,6 +104,9 @@ void Engine::set_muted(bool)
 void Engine::set_deafened(bool)
 {
 }
+void Engine::set_master_gain(float)
+{
+}
 namespace bg
 {
 bool available()
@@ -234,7 +237,86 @@ struct DirectCallFixture : testing::Test
     {
         return client.dm_answer_by_ != std::chrono::steady_clock::time_point{};
     }
+    void add_phone_rooms()
+    {
+        client.update(
+            [](Snapshot &s)
+            {
+                Guild g;
+                g.id = "80";
+                Channel voice;
+                voice.id = "81";
+                voice.type = 2;
+                g.channels.push_back(voice);
+                Channel text;
+                text.id = "82";
+                text.type = 0;
+                g.channels.push_back(text);
+                s.guilds.push_back(g);
+            });
+    }
+    PhoneVoiceIntent phone_join(const std::shared_ptr<std::atomic<bool>> &lease)
+    {
+        const auto s = view();
+        PhoneVoiceIntent cmd;
+        cmd.op = PhoneVoiceOp::join;
+        cmd.account = s.me_id;
+        cmd.generation = s.session_generation;
+        cmd.guild = "80";
+        cmd.channel = "81";
+        cmd.lease = lease;
+        return cmd;
+    }
 };
+
+TEST_F(DirectCallFixture, PhoneJoinNeedsVisibleOrdinaryRoomAndCurrentPairingAtExecution)
+{
+    add_phone_rooms();
+    auto lease = std::make_shared<std::atomic<bool>>(true);
+    auto cmd = phone_join(lease);
+    client.request_phone_voice(cmd);
+    lease->store(false);
+    flush();
+    EXPECT_TRUE(states.empty());
+    lease = std::make_shared<std::atomic<bool>>(true);
+    cmd.lease = lease;
+    cmd.channel = "82";
+    client.request_phone_voice(cmd);
+    flush();
+    EXPECT_TRUE(states.empty());
+    cmd.channel = "81";
+    client.request_phone_voice(cmd);
+    flush();
+    ASSERT_EQ(states.size(), 1u);
+    EXPECT_EQ(states.back().channel, "81");
+}
+
+TEST_F(DirectCallFixture, PhoneCommandsCannotActOnNewSessionOrDifferentCall)
+{
+    add_phone_rooms();
+    auto lease = std::make_shared<std::atomic<bool>>(true);
+    auto cmd = phone_join(lease);
+    client.request_phone_voice(cmd);
+    event("READY", R"({"user":{"id":"1","username":"Me"}})");
+    add_phone_rooms();
+    flush();
+    EXPECT_NE(view().session_generation, cmd.generation);
+    EXPECT_TRUE(states.empty());
+    client.join_voice("80", "81");
+    flush();
+    ASSERT_EQ(states.size(), 1u);
+    cmd = phone_join(lease);
+    cmd.op = PhoneVoiceOp::leave;
+    cmd.expected_call = "previous";
+    client.request_phone_voice(cmd);
+    flush();
+    EXPECT_EQ(view().voice_channel_id, "81");
+    cmd.expected_call = "81";
+    client.request_phone_voice(cmd);
+    lease.reset();
+    flush();
+    EXPECT_EQ(view().voice_channel_id, "81");
+}
 
 TEST_F(DirectCallFixture, DialRingsOnlySelectedPeerOnceAfterCallExists)
 {

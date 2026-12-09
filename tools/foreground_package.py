@@ -32,6 +32,9 @@ SOURCE_DIRS = (
 SPECIFIC = (
     "main.cpp",
     "foreground/services.cpp",
+    "foreground/release_check.cpp",
+    "foreground/voice_remote.cpp",
+    "foreground/remote_control.cpp",
     "voice/engine.cpp",
     "voice/mic.cpp",
     "platform/ps5/audio_out.cpp",
@@ -39,6 +42,7 @@ SPECIFIC = (
     "platform/ps5/pad.cpp",
     "platform/ps5/system.cpp",
     "dc/client.cpp",
+    "dc/foreground_activity.cpp",
     "dc/markdown.cpp",
     "dc/media.cpp",
     "dc/media_decode.cpp",

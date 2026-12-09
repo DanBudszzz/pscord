@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 #include "dc/client.hpp"
 #include "core/edition.hpp"
+#include "dc/foreground_activity.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -1329,6 +1330,64 @@ void Client::set_voice_muted(bool muted)
     post([this, muted] { apply_voice_flags(muted, voice_deafened_); });
 }
 
+void Client::request_phone_voice(PhoneVoiceIntent intent)
+{
+    if constexpr (!edition::foreground)
+        return;
+    post(
+        [this, intent = std::move(intent)]
+        {
+            const auto lease = intent.lease.lock();
+            if (!lease || !lease->load() || !gateway_ || !intent.generation)
+                return;
+            {
+                // A controller command can be queued behind a hangup, channel move or
+                // reconnect. Check the live account, room and pairing again on this worker.
+                std::lock_guard hold(lock_);
+                if (state_.state != State::ready || state_.me_id != intent.account ||
+                    state_.session_generation != intent.generation)
+                    return;
+                if (intent.op == PhoneVoiceOp::join)
+                {
+                    if (intent.guild.empty() || intent.channel.empty())
+                        return;
+                    const Guild *g = find_guild(state_, intent.guild);
+                    if (!g ||
+                        std::none_of(g->channels.begin(), g->channels.end(), [&](const Channel &c)
+                                     { return c.type == 2 && c.id == intent.channel; }))
+                        return;
+                }
+                else if (intent.expected_call.empty() ||
+                         intent.expected_call != state_.voice_channel_id ||
+                         intent.expected_call != voice_channel_)
+                    return;
+            }
+            if (!lease->load())
+                return;
+            switch (intent.op)
+            {
+            case PhoneVoiceOp::join:
+                begin_voice(intent.guild, intent.channel);
+                break;
+            case PhoneVoiceOp::leave:
+                end_voice(true);
+                break;
+            case PhoneVoiceOp::mute:
+            case PhoneVoiceOp::unmute:
+                apply_voice_flags(intent.op == PhoneVoiceOp::mute, voice_deafened_);
+                break;
+            case PhoneVoiceOp::deafen:
+            case PhoneVoiceOp::undeafen:
+                apply_voice_flags(voice_muted_, intent.op == PhoneVoiceOp::deafen);
+                break;
+            case PhoneVoiceOp::volume:
+                if (intent.volume >= 0 && intent.volume <= 200)
+                    voice::Engine::instance().set_master_gain(float(intent.volume) / 100.f);
+                break;
+            }
+        });
+}
+
 void Client::set_voice_deafened(bool deafened)
 {
     post([this, deafened] { apply_voice_flags(voice_muted_, deafened); });
@@ -2005,6 +2064,8 @@ bool Client::login_with_qr()
 
 void Client::run_gateway()
 {
+    activity_feedback_.store(share_app_activity_.load() ? ActivityFeedback::waiting
+                                                        : ActivityFeedback::off);
     // The daemon reports the game once this process is gone; it needs the user
     // token before the console closes us, and it may still be starting.
     if constexpr (!edition::foreground)
@@ -2057,6 +2118,7 @@ void Client::run_gateway()
     // Rich Presence follows the game the console runs beside PSCord. Detection
     // is cheap and only a change (or a late icon) sends an OP 3 frame.
     auto next_presence = Clock::now();
+    ForegroundActivity app_activity;
     std::string presence_tid = "\x01";
     std::int64_t presence_start = 0;
     std::int64_t presence_sent = 0;
@@ -2106,7 +2168,18 @@ void Client::run_gateway()
                          (sequence < 0 ? std::string("null") : std::to_string(sequence)) + "}");
             next_beat = Clock::now() + std::chrono::milliseconds(heartbeat_ms);
         }
-        if (!edition::foreground && got_ready && Clock::now() >= next_presence)
+        if (edition::foreground && got_ready && Clock::now() >= next_presence)
+        {
+            const auto change = app_activity.change(share_app_activity_.load());
+            if (!change.frame.empty())
+            {
+                if (ws.send_text(change.frame))
+                    app_activity.delivered(change);
+                next_presence = Clock::now() + std::chrono::seconds(5);
+            }
+            activity_feedback_.store(app_activity.feedback(share_app_activity_.load()));
+        }
+        else if (!edition::foreground && got_ready && Clock::now() >= next_presence)
         {
             presence::Game game;
             presence::detect(&game);
@@ -2194,11 +2267,13 @@ void Client::run_gateway()
                     s.state = State::connecting;
                     s.status = i18n::T("Loading your account...");
                 });
-            ws.send_text(
-                "{\"op\":2,\"d\":{\"token\":\"" + json_escape(token_) +
-                "\",\"properties\":" + properties_json() +
-                ",\"presence\":{\"status\":\"online\",\"since\":0,\"activities\":[],\"afk\":false},"
-                "\"compress\":false,\"client_state\":{\"guild_versions\":{}}}}");
+            const std::string initial_presence =
+                edition::foreground ? ""
+                                    : "\"presence\":{\"status\":\"online\",\"since\":0,"
+                                      "\"activities\":[],\"afk\":false},";
+            ws.send_text("{\"op\":2,\"d\":{\"token\":\"" + json_escape(token_) +
+                         "\",\"properties\":" + properties_json() + "," + initial_presence +
+                         "\"compress\":false,\"client_state\":{\"guild_versions\":{}}}}");
         }
         else if (op == 1)
         {
@@ -2222,6 +2297,15 @@ void Client::run_gateway()
         else if (op == 0)
         {
             const std::string type = str(root, "t");
+            if constexpr (edition::foreground)
+            {
+                if (type == "READY")
+                    app_activity.ready(d);
+                else if (type == "SESSIONS_REPLACE")
+                    app_activity.sessions(d);
+                else if (type == "USER_SETTINGS_UPDATE")
+                    app_activity.privacy(d);
+            }
             handle_dispatch(type, d);
             if (type == "READY")
             {
@@ -2781,6 +2865,7 @@ void Client::handle_dispatch(const std::string &type, const void *data)
                 s.status.clear();
                 s.me = me;
                 s.me_id = me_id;
+                s.session_generation = ++session_generation_;
                 s.me_avatar = me_avatar;
                 me_id_ = me_id;
                 s.guilds = std::move(guilds);

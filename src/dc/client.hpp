@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <mutex>
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "dc/direct_call.hpp"
+#include "dc/foreground_activity.hpp"
 #include "dc/net/http_server.hpp"
 
 namespace dc
@@ -221,6 +224,8 @@ struct Snapshot
     std::string web_error;    // why the sign-in page is not running
     std::string me;
     std::string me_id;
+    std::uint64_t session_generation =
+        0; // changes at each READY, including same-account reconnects
     std::string me_avatar;
     std::vector<Guild> guilds;
     std::string guild_id; // of the open channel; empty for DMs
@@ -238,6 +243,26 @@ struct Snapshot
     bool voice_muted = false;
     std::string checking_dm; // call eligibility request in flight for this DM
     Invite invite;
+};
+
+enum class PhoneVoiceOp
+{
+    join,
+    leave,
+    mute,
+    unmute,
+    deafen,
+    undeafen,
+    volume
+};
+struct PhoneVoiceIntent
+{
+    PhoneVoiceOp op = PhoneVoiceOp::leave;
+    std::string account;
+    std::uint64_t generation = 0;
+    std::string expected_call, guild, channel;
+    int volume = 100;
+    std::weak_ptr<std::atomic<bool>> lease;
 };
 
 class Client
@@ -260,10 +285,19 @@ class Client
     void open_post(const std::string &forum_id, const std::string &post_id);
     void send_message(const std::string &text);
     void join_voice(const std::string &guild_id, const std::string &channel_id);
+    void request_phone_voice(PhoneVoiceIntent intent);
     void call_dm(const std::string &channel_id);
     void respond_to_call(const std::string &channel_id, const std::string &message_id, bool answer);
     void leave_voice();
     void set_voice_muted(bool muted);
+    void set_foreground_activity(bool enabled)
+    {
+        share_app_activity_.store(enabled);
+    }
+    ActivityFeedback foreground_activity_feedback() const
+    {
+        return activity_feedback_.load();
+    }
     void set_voice_deafened(bool deafened);
     // One OP 4 carrying both self flags, so toggling one never clears the other.
     void set_voice_flags(bool muted, bool deafened);
@@ -372,9 +406,12 @@ class Client
     bool voice_deafened_ = false;
     std::chrono::steady_clock::time_point remote_poll_at_{};
     bool stream_screen_ = false;
+    std::atomic<bool> share_app_activity_{false};
+    std::atomic<ActivityFeedback> activity_feedback_{ActivityFeedback::off};
     int stream_preset_ = 0;
     bool presence_yielded_ = false;
     std::string me_id_;
+    std::uint64_t session_generation_ = 0;
     std::string invite_config_;
     std::string invite_counter_;
     std::string voice_file_;
