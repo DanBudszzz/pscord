@@ -47,7 +47,6 @@ namespace
 {
 
 constexpr int kHeartsMs = 15000;
-constexpr std::size_t kRawFrameCap = 0x180000;
 constexpr int kRetryCaptureMs = 1500;
 // Reopening the encoder is not free: while the Home menu has focus the title
 // tap refuses every time, and a 1.5 s loop would hammer the encoder and the
@@ -240,7 +239,7 @@ struct Session::Impl
 
 void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t start_ms)
 {
-    std::vector<std::uint8_t> raw(kRawFrameCap);
+    std::vector<std::uint8_t> raw(kMaxEncodedFrameBytes);
     std::uint64_t privacy_since = 0;
 
     while (!stop.load(std::memory_order_relaxed) && !pumps_stop.load(std::memory_order_relaxed))

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "stream/stream_dave.hpp"
+#include "stream/dave_frame.hpp"
 
 #include <array>
 #include <cstdio>
@@ -339,21 +340,9 @@ std::vector<std::uint8_t> StreamDave::encrypt(bool video, std::uint32_t ssrc,
                                               const std::uint8_t *frame, std::size_t len)
 {
     std::lock_guard<std::mutex> hold(impl_->mu);
-    if (!impl_->enc || frame == nullptr || len == 0)
-    {
+    if (!impl_->enc)
         return {};
-    }
-    const auto media = video ? dave::MediaType::Video : dave::MediaType::Audio;
-    std::vector<std::uint8_t> out(impl_->enc->GetMaxCiphertextByteSize(media, len));
-    std::size_t written = 0;
-    if (impl_->enc->Encrypt(media, ssrc, dave::MakeArrayView(frame, len),
-                            dave::MakeArrayView(out.data(), out.size()),
-                            &written) != dave::IEncryptor::Success)
-    {
-        return {};
-    }
-    out.resize(written);
-    return out;
+    return protect_frame(*impl_->enc, video, ssrc, frame, len);
 }
 
 int StreamDave::active_version() const
