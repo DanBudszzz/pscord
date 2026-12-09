@@ -18,6 +18,8 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 
 ## Features
 
+**Development (`user-integrations`, 01.000.035):** Settings → Integrations adds session-scoped PSCord activity, foreground-release checks and paired phone controls for voice. These changes are not in the published `.034` ZIP. See [feature scope, pairing, and the native gameplay requirement](docs/NATIVE_INTEGRATIONS.md).
+
 - **Servers and DMs**: server rail, channels with unread and mention badges, member list with role colours, direct messages.
 - **Messages drawn like the desktop client**: markdown, mentions, replies, reactions, embeds, GIFs, stickers, custom emoji, attachments and avatars.
 - **Write messages** with an on-screen keyboard (Square).
@@ -34,12 +36,12 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 Checklist of work still ahead. PRs that move any of these forward are welcome.
 
 ### Background voice
-- [ ] Stable background audio via process-local PartyDaemon inject (replace fragile ptrace-per-grain pumping)
-- [ ] Idle silence, pump re-inject on PartyDaemon restart, and clear “in call in the background” UI state
+- [ ] Continue a PSCord call across a title switch through a supported PS5 background-audio session or platform-owned handoff.
 
 ### Game streaming
 - [ ] Watch Discord Go Live / Activity streams (video decode + overlay)
-- [x] Outgoing Go Live in the separate streaming source branch (not packaged in the foreground prerelease)
+- [x] Exercise the sender against a loopback receiver on the separate diagnostics branch.
+- [ ] Verify that a friend sees moving gameplay in official Discord after the player switches from PSCord to a game on PS5 13.60. See the [native capture requirement](docs/NATIVE_INTEGRATIONS.md#where-the-native-gameplay-path-stops).
 
 ### Security
 - [ ] Protect the on-console session token (encrypt `session.txt` or equivalent)
@@ -57,6 +59,8 @@ Checklist of work still ahead. PRs that move any of these forward are welcome.
 - [ ] Keep this roadmap and `docs/PARTY_DAEMON_BG_VOICE.md` accurate as background voice lands
 
 ## Go Live troubleshooting
+
+[11.60 versus 13.60: which build, which background ELF, and what the evidence shows](docs/GO_LIVE_BUILD_REVIEW.md).
 
 For the separate diagnostics source branch, [the sender-report guide](docs/STREAM_DIAGNOSTICS.md) explains the Go Live checkpoints. The foreground prerelease does not generate Go Live reports.
 
@@ -85,7 +89,7 @@ Pull requests are welcome. **You do not need a local PS5 toolchain.** GitHub Act
 
 Details: [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/PULL_REQUEST_BUILDS.md](docs/PULL_REQUEST_BUILDS.md).
 
-A version tag matching `sce_sys/param.json` `contentVersion` (`NN.NNN.NNN`) publishes a GitHub Release from CI. OTA upload to desstannsoftware.com is maintainer-only.
+A tag matching `release/foreground.json` → `releaseTag` (`NN.NNN.NNN-foreground.N`) publishes a foreground prerelease from CI. Its numeric prefix matches `sce_sys/param.json` → `contentVersion`.
 
 ## Licence
 

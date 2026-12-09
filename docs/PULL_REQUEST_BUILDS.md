@@ -6,7 +6,7 @@ installable **PSCord** (`PPSA99190`) ZIP, kept for 14 days, that a reviewer can 
 console before merging.
 
 Pushes to `main` and version tags use the same workflow. Releases are published only from
-matching `NN.NNN.NNN` tags.
+tags matching the packaged foreground `releaseTag` (`NN.NNN.NNN-foreground.N`).
 
 ## What a pull request produces
 
@@ -29,6 +29,8 @@ Two details are deliberate:
   `param.json` as the release it is based on. The label is a separate file.
 
 ## Getting the build
+
+For the integrations development line the publish tag is the `releaseTag` in `release/foreground.json` (for example `01.000.035-foreground.1`); its numeric prefix must match `sce_sys/param.json`. The same channel is used by Settings → Integrations → Check for updates. Changes on a development branch do not update an installed copy.
 
 On the `01.000.034` foreground line, Build uses the foreground source and asset inventory. The package verifier checks the executable, the pinned runtime checksum, the edition manifest and the entire ZIP member list before the artifact can be uploaded. The [foreground release notes](../release/notes-01.000.034.md) describe its controls and scope.
 

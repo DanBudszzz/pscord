@@ -1,5 +1,7 @@
 # Phone remote (Go Live)
 
+This is the older background daemon's remote. Its **11.60 hardware observations** are recorded under [Verification](#verification). The [01.000.035 phone controller](NATIVE_INTEGRATIONS.md#pair-a-phone-for-foreground-voice) is a different integration for foreground voice.
+
 The daemon serves a small control page on the LAN. A phone opens it and starts
 or stops Go Live while a game is running, on **every firmware**: it never
 touches Game Base, `SceShellUI` or a Hermes bundle.

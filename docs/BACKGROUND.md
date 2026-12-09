@@ -1,5 +1,7 @@
 # The background core
 
+**Edition:** this describes the original two-component PSCord architecture. The `01.000.034` and `01.000.035` foreground packages do not control the background ELF. See the [11.60 / 13.60 build review](GO_LIVE_BUILD_REVIEW.md) for the release inventory and hardware evidence.
+
 PSCord's long-term shape is a **core** that keeps the Discord session alive
 while a game runs, with the app as its window. This note records why, what is
 in place today, and what each remaining milestone needs.
