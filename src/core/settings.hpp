@@ -34,6 +34,8 @@ struct Settings
     bool stream_screen = false;
     // Go Live quality, an index into kStreamPresets; applies at the next start.
     int stream_preset = 0;
+    bool share_app_activity = false;
+    bool check_updates_on_launch = false;
 
     struct StreamPreset
     {

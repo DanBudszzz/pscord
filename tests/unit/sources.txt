@@ -20,6 +20,7 @@ src/core/version.cpp
 src/dc/net/utc_clock.cpp
 src/dc/net/http.cpp
 src/foreground/release_check.cpp
+src/dc/foreground_activity.cpp
 src/gamebase/gamebase_api.cpp
 src/gamebase/hbc_patch.c
 src/demo/catalog.cpp

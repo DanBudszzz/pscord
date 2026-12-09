@@ -49,9 +49,10 @@ TEST(SaveFile, RejectsCorruptionTruncationKindAndTrailingBytes)
 
 TEST(SaveFile, WritesAtomicallyAndReadsBack)
 {
-    char directory[] = "/tmp/hui-save-XXXXXX";
-    ASSERT_NE(mkdtemp(directory), nullptr);
-    const std::string root = std::string(directory) + "/data";
+    const char *tmp = std::getenv("TMPDIR");
+    std::string directory = std::string(tmp && *tmp ? tmp : "/tmp") + "/hui-save-XXXXXX";
+    ASSERT_NE(mkdtemp(directory.data()), nullptr);
+    const std::string root = directory + "/data";
     ASSERT_TRUE(hui::save::ensure_directory(root));
     ASSERT_TRUE(hui::save::ensure_directory(root));
     const std::string path = root + "/settings.bin";
@@ -67,7 +68,7 @@ TEST(SaveFile, WritesAtomicallyAndReadsBack)
 
     unlink(path.c_str());
     rmdir(root.c_str());
-    rmdir(directory);
+    rmdir(directory.c_str());
 }
 
 TEST(Settings, RoundTripsEveryField)
@@ -86,6 +87,7 @@ TEST(Settings, RoundTripsEveryField)
     settings.concept_index = 7;
     settings.stream_screen = true;
     settings.stream_preset = 2;
+    settings.share_app_activity = settings.check_updates_on_launch = true;
     hui::Settings read;
     ASSERT_TRUE(hui::decode_settings(hui::encode_settings(settings), &read));
     EXPECT_EQ(read.music_volume, 3);
@@ -101,6 +103,8 @@ TEST(Settings, RoundTripsEveryField)
     EXPECT_EQ(read.concept_index, 7);
     EXPECT_TRUE(read.stream_screen);
     EXPECT_EQ(read.stream_preset, 2);
+    EXPECT_TRUE(read.share_app_activity);
+    EXPECT_TRUE(read.check_updates_on_launch);
     EXPECT_FLOAT_EQ(hui::Settings::gain(10), 1.0f);
     EXPECT_FLOAT_EQ(hui::Settings::gain(0), 0.0f);
 }
@@ -131,13 +135,25 @@ TEST(Settings, VersionFourDefaultsToGameOnly)
     hui::Settings settings;
     settings.stream_screen = true;
     std::string data = hui::encode_settings(settings);
-    // Version 4 had neither the stream source nor the quality byte.
-    data.resize(data.size() - 2);
+    // Last v4 field was the selected concept; preserve its released layout.
+    data.resize(12);
     data[0] = 4;
     hui::Settings read;
     ASSERT_TRUE(hui::decode_settings(data, &read));
     EXPECT_FALSE(read.stream_screen);
     EXPECT_EQ(read.stream_preset, 0);
+}
+
+TEST(Settings, ForegroundIntegrationsAreOffWhenUpgradingFromVersionSix)
+{
+    const unsigned char legacy[] = {6, 4, 8, 7, 0, 0, 0, 1, 1, 2, 1, 0, 1, 3};
+    const std::string data(reinterpret_cast<const char *>(legacy), sizeof legacy);
+    hui::Settings read;
+    ASSERT_TRUE(hui::decode_settings(data, &read));
+    EXPECT_FALSE(read.share_app_activity);
+    EXPECT_FALSE(read.check_updates_on_launch);
+    EXPECT_TRUE(read.stream_screen);
+    EXPECT_EQ(read.stream_preset, 3);
 }
 
 TEST(SaveFile, ListFilesPrefersTheIndex)

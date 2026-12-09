@@ -13,7 +13,7 @@ namespace hui
 
 namespace
 {
-constexpr std::uint8_t kVersion = 6; // 5 added the stream source; 6 the quality preset
+constexpr std::uint8_t kVersion = 7; // 7 adds opt-in activity and foreground release checks
 } // namespace
 
 std::string encode_settings(const Settings &settings)
@@ -33,6 +33,8 @@ std::string encode_settings(const Settings &settings)
     w.put(static_cast<std::uint8_t>(settings.concept_index));
     w.put_bool(settings.stream_screen);
     w.put(static_cast<std::uint8_t>(settings.stream_preset));
+    w.put<std::uint8_t>((settings.share_app_activity ? 1 : 0) |
+                        (settings.check_updates_on_launch ? 2 : 0));
     return w.data();
 }
 
@@ -61,6 +63,14 @@ bool decode_settings(std::string_view data, Settings *settings)
     if (version >= 6)
         s.stream_preset =
             std::clamp<int>(r.get<std::uint8_t>(), 0, Settings::kStreamPresetCount - 1);
+    if (version >= 7)
+    {
+        const auto flags = r.get<std::uint8_t>();
+        if (flags & ~3u)
+            return false;
+        s.share_app_activity = (flags & 1u) != 0;
+        s.check_updates_on_launch = (flags & 2u) != 0;
+    }
     if (!r.finished())
         return false;
     *settings = s;
