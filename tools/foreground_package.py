@@ -118,7 +118,89 @@ def stage(folder, root=ROOT):
     shutil.copyfile(root / "release/foreground.json", folder / "edition.json")
 
 
-def verify_link(image, inventory):
+# ps5-opengl 1.0.2 / SDK 0.42, taken from the verified graphics and SDK archives.
+# The renderer's screen object has two capped writes to the system text console.
+# This optional log sink has no process or memory-access operation.
+TEXT_SINK = "sceKernelDebugOutText"
+GRAPHICS_ARCHIVE_SHA256 = "7fd5d7a1beb7bf5af42e6a6936b88b1266cba3f224d3a60c3a6a09285e339ae1"
+SYSTEM_STUB_SHA256 = "c6579f2614d8b8f905a673f810a1b562f1432b07397d61c11e876b5648428753"
+
+
+def cross_references(linkmap, symbol):
+    """Read LLD's references for one exact symbol, not the address map."""
+    in_table = False
+    selected = False
+    entries = []
+    with linkmap.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not in_table:
+                in_table = line.strip() == "Cross Reference Table"
+                continue
+            if not line.strip():
+                continue
+            if line[0].isspace():
+                if selected:
+                    entries.append(line.strip())
+                continue
+            if selected:
+                break
+            fields = line.split(None, 1)
+            selected = len(fields) == 2 and fields[0].split("@", 1)[0] == symbol
+            if selected:
+                entries.append(fields[1].strip())
+    return entries
+
+
+def pinned_renderer_text(entries, root):
+    renderer = (root / ".deps/ps5-opengl/current/lib/libps5_opengl_core33.a").resolve()
+    provider = (root / ".deps/native/ps5-payload-sdk/target/lib/libkernel.so").resolve()
+    member = "(ps5_screen.o)"
+    seen_renderer = False
+    for index, entry in enumerate(entries):
+        if entry.endswith(member) and (root / entry[: -len(member)]).resolve() == renderer:
+            seen_renderer = True
+        elif index != 0 or (root / entry).resolve() != provider:
+            return False
+    return (
+        seen_renderer
+        and renderer.is_file()
+        and provider.is_file()
+        and hashlib.sha256(renderer.read_bytes()).hexdigest() == GRAPHICS_ARCHIVE_SHA256
+        and hashlib.sha256(provider.read_bytes()).hexdigest() == SYSTEM_STUB_SHA256
+    )
+
+
+def verify_imports(symbols, linkmap, root=ROOT):
+    forbidden = re.compile(
+        r"^(?:ptrace|ktrace|kernel_(?:copyin|copyout|read|write|set_ucred)\w*|sceKernelDebug\w*)$"
+    )
+    restricted = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 2:
+            name = fields[-1].split("@")[0]
+            if forbidden.fullmatch(name):
+                restricted.setdefault(name, set()).add(fields[-2])
+    if TEXT_SINK in restricted:
+        refs = cross_references(linkmap, TEXT_SINK)
+        origins = ", ".join(Path(s).name for s in refs) or "no linker cross-reference"
+        require(
+            restricted[TEXT_SINK] == {"w"}, "Non-optional text sink in foreground link: " + origins
+        )
+        require(
+            pinned_renderer_text(refs, root), "Unverified foreground text-logger origin: " + origins
+        )
+        del restricted[TEXT_SINK]
+    require(
+        not restricted,
+        "Unexpected imports in foreground executable: "
+        + ", ".join(
+            f"{name} ({'/'.join(sorted(kinds))})" for name, kinds in sorted(restricted.items())
+        ),
+    )
+
+
+def verify_link(image, inventory, linkmap):
     require(
         inventory.read_text().splitlines() == sources(),
         "Linked source inventory is not the foreground profile",
@@ -131,12 +213,7 @@ def verify_link(image, inventory):
     nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or shutil.which("nm")
     require(nm is not None, "An object symbol reader is required for the foreground link check")
     symbols = subprocess.check_output([nm, "-u", str(image)], text=True)
-    forbidden = re.compile(
-        r"^(?:ptrace|ktrace|kernel_(?:copyin|copyout|read|write|set_ucred)\w*|sceKernelDebug\w*)$"
-    )
-    imports = {line.split()[-1].split("@")[0] for line in symbols.splitlines() if line.split()}
-    rejected = sorted(name for name in imports if forbidden.fullmatch(name))
-    require(not rejected, "Unexpected imports in foreground executable: " + ", ".join(rejected))
+    verify_imports(symbols, linkmap)
 
 
 def verify(path, root=ROOT):
@@ -212,6 +289,7 @@ def main():
     check = subs.add_parser("check-link")
     check.add_argument("image", type=Path)
     check.add_argument("inventory", type=Path)
+    check.add_argument("linkmap", type=Path)
     subs.add_parser("verify").add_argument("zip", type=Path)
     a = parser.parse_args()
     try:
@@ -221,7 +299,7 @@ def main():
         elif a.action == "stage":
             stage(a.folder)
         elif a.action == "check-link":
-            verify_link(a.image, a.inventory)
+            verify_link(a.image, a.inventory, a.linkmap)
         else:
             s = verify(a.zip)
             print(

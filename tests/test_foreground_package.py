@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("fgpkg", ROOT / "tools/foreground_package.py")
@@ -20,6 +21,44 @@ spec.loader.exec_module(fg)
 
 
 class ForegroundPackageTests(unittest.TestCase):
+    def test_only_the_pinned_renderer_may_weakly_reference_the_text_sink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / ".deps/ps5-opengl/current/lib/libps5_opengl_core33.a"
+            provider = root / ".deps/native/ps5-payload-sdk/target/lib/libkernel.so"
+            for file in (archive, provider):
+                file.parent.mkdir(parents=True)
+                file.write_bytes(file.name.encode())
+            linkmap = root / "app.map"
+            header = f"Cross Reference Table\n\nSymbol  File\n{fg.TEXT_SINK}  {provider}\n"
+            record = f"    {archive}(ps5_screen.o)\n"
+            weak = f"    w {fg.TEXT_SINK}\n"
+            with (
+                patch.object(
+                    fg, "GRAPHICS_ARCHIVE_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest()
+                ),
+                patch.object(
+                    fg, "SYSTEM_STUB_SHA256", hashlib.sha256(provider.read_bytes()).hexdigest()
+                ),
+            ):
+                linkmap.write_text(header + record + "unrelated   app.o\n")
+                fg.verify_imports(weak, linkmap, root)
+                for symbols in (
+                    f"U {fg.TEXT_SINK}",
+                    weak + " U ptrace",
+                    weak + " w sceKernelDebugOther",
+                ):
+                    with self.subTest(symbols=symbols), self.assertRaises(ValueError):
+                        fg.verify_imports(symbols, linkmap, root)
+                for wrong in ("", f"    {archive}(unreviewed.o)\n", record + "    app.o\n"):
+                    linkmap.write_text(header + wrong)
+                    with self.subTest(refs=wrong), self.assertRaises(ValueError):
+                        fg.verify_imports(weak, linkmap, root)
+                linkmap.write_text(header + record)
+                archive.write_bytes(b"another renderer build")
+                with self.assertRaises(ValueError):
+                    fg.verify_imports(weak, linkmap, root)
+
     def test_foreground_logger_needs_only_application_stdout(self):
         # Link the real logger with no console debug service or test double.
         with tempfile.TemporaryDirectory() as tmp:

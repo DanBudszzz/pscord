@@ -32,6 +32,8 @@ Two details are deliberate:
 
 On the `01.000.034` foreground line, Build uses the foreground source and asset inventory. The package verifier checks the executable, the pinned runtime checksum, the edition manifest and the entire ZIP member list before the artifact can be uploaded. The [foreground release notes](../release/notes-01.000.034.md) describe its controls and scope.
 
+The app logger uses its own stdout. The pinned graphics SDK also has an optional text-console sink: the linker cross-reference must attribute its weak import solely to the verified renderer screen object. An application reference, a different SDK digest, or a process-control import fails the package check.
+
 1. Open the pull request, then **Checks** and the **Build** run (or the run's page under
    **Actions**).
 2. Download the artifact named `pscord-PR<number>-<commit>` from the run's

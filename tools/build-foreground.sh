@@ -252,7 +252,7 @@ if [[ -n ${pacbrew_root:-} ]]; then
     done < <(find "$pacbrew_root" -type f \( -name '*.a' -o -name '*.so' \) -print0 | sort -z)
 fi
 ninja_edge LINK "$build/llvm-pie.elf" "$sdk_root/bin/prospero-lld" \
-    -T "$native/ps5-pie.ld" --eh-frame-hdr "${wrap_options[@]}" \
+    -T "$native/ps5-pie.ld" --eh-frame-hdr --cref "-Map=$build/foreground.linkmap" "${wrap_options[@]}" \
     --version-script "$native/app-symbols.map" \
     -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \
     --as-needed "${stub_paths[@]}" "$sdk_root"/target/lib/*.so
@@ -263,7 +263,7 @@ ninja_edge CONVERT "$build/eboot.elf" "$tool" link --in "$build/llvm-pie.elf" --
 ninja_run
 
 app="$dist/$title_id"
-python3 "$root/tools/foreground_package.py" check-link "$build/llvm-pie.elf" "$build/foreground-sources.txt"
+python3 "$root/tools/foreground_package.py" check-link "$build/llvm-pie.elf" "$build/foreground-sources.txt" "$build/foreground.linkmap"
 rm -rf -- "$app"
 mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$build/eboot.elf" --out "$app/eboot.bin" \
