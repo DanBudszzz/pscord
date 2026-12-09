@@ -14,6 +14,7 @@
 #include "core/frame_stats.hpp"
 #include "core/input.hpp"
 #include "core/save_file.hpp"
+#include "core/edition.hpp"
 #include "core/settings.hpp"
 #include "core/version.hpp"
 #include "demo/catalog.hpp"
@@ -217,19 +218,23 @@ int main()
     // made people barely audible.
     mixer.set_stream_follows_music(0, false);
     voice::Engine::instance().set_output(&call_audio);
-    voice::bg::start_relay(&call_audio);
-    // Start the daemon now, not only when a call begins: it is also what
-    // reports the running game once the console closes PSCord to start a
-    // game. Without elfldr this fails harmlessly and presence stays in-app.
-    voice::bg::start_presence_link();
-    std::thread(
-        []
-        {
-            std::string status;
-            const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
-            sys::log("[HUI] background daemon %s (%s)", up ? "up" : "unavailable", status.c_str());
-        })
-        .detach();
+    if constexpr (!dc::edition::foreground)
+    {
+        voice::bg::start_relay(&call_audio);
+        // Start the daemon now, not only when a call begins: it is also what
+        // reports the running game once the console closes PSCord to start a
+        // game. Without elfldr this fails harmlessly and presence stays in-app.
+        voice::bg::start_presence_link();
+        std::thread(
+            []
+            {
+                std::string status;
+                const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
+                sys::log("[HUI] background daemon %s (%s)", up ? "up" : "unavailable",
+                         status.c_str());
+            })
+            .detach();
+    }
     ps5::AudioOut audio_out;
     audio_out.start(mixer);
     audio::SoundBank sounds;
@@ -242,14 +247,19 @@ int main()
     const std::string version = read_content_version("/app0/sce_sys/param.json");
     shell.set_version(version);
     dc_report_missing_imports();
-    dc::Client::instance().set_invite_source(kInviteConfig, "/data/ps5discord/invite-launches.txt");
+    dc::Client::instance().set_invite_source(
+        kInviteConfig, dc::edition::foreground ? std::string(kDataRoot) + "/invite-launches.txt"
+                                               : "/data/ps5discord/invite-launches.txt");
     dc::Client::instance().start(std::string(kAssets) + "/cacert.pem",
                                  std::string(kDataRoot) + "/session.txt",
-                                 "/data/ps5discord/token.txt");
-    dc::Client::instance().start_web(8090);
-    dc::Client::instance().set_stream_screen(shell.settings().stream_screen);
-    dc::Client::instance().set_stream_quality(shell.settings().stream_preset);
-    update::Updater::instance().start(version, kUpdateManifest, "/data/ps5discord/update");
+                                 dc::edition::foreground ? "" : "/data/ps5discord/token.txt");
+    if constexpr (!dc::edition::foreground)
+    {
+        dc::Client::instance().start_web(8090);
+        dc::Client::instance().set_stream_screen(shell.settings().stream_screen);
+        dc::Client::instance().set_stream_quality(shell.settings().stream_preset);
+        update::Updater::instance().start(version, kUpdateManifest, "/data/ps5discord/update");
+    }
     sys::log("[HUI] version %s designs=%zu", version.empty() ? "unknown" : version.c_str(),
              shell.concept_count());
 
@@ -326,8 +336,11 @@ int main()
             InputSettings input_settings = tracker.settings();
             input_settings.swap_confirm = settings.swap_confirm;
             tracker.set_settings(input_settings);
-            dc::Client::instance().set_stream_screen(settings.stream_screen);
-            dc::Client::instance().set_stream_quality(settings.stream_preset);
+            if constexpr (!dc::edition::foreground)
+            {
+                dc::Client::instance().set_stream_screen(settings.stream_screen);
+                dc::Client::instance().set_stream_quality(settings.stream_preset);
+            }
         }
         const app::Feedback &feedback = shell.feedback();
         for (const audio::CueEvent &event : feedback.cues)
@@ -437,7 +450,8 @@ int main()
         }
         if (frames % 60 == 0)
         {
-            poll_request();
+            if constexpr (!dc::edition::foreground)
+                poll_request();
             if (quit_requested || collect_wait > kCollectSeconds)
             {
                 sys::log("[HUI] closing: %s",

@@ -112,6 +112,9 @@ bool available()
 }
 bool ensure_running(const std::string &, std::string *)
 {
+#ifdef PSCORD_FOREGROUND_ONLY
+    ADD_FAILURE() << "Foreground voice must not try to start a background service";
+#endif
     return false;
 }
 bool join(const JoinInfo &, bool, std::string *)

@@ -8,6 +8,7 @@
 #include "concepts/discord_ui.hpp"
 #include "dc/client.hpp"
 #include "core/version.hpp"
+#include "core/edition.hpp"
 #include "i18n/i18n.hpp"
 #include "update/updater.hpp"
 #include "voice/bg_client.hpp"
@@ -549,7 +550,8 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::select);
             return;
         }
-        if (input.is_pressed(Action::jump_prev) && !snap_.voice_guild_id.empty())
+        if (!dc::edition::foreground && input.is_pressed(Action::jump_prev) &&
+            !snap_.voice_guild_id.empty())
         {
             dc::Client::instance().toggle_stream();
             feedback.play(audio::Cue::select);
@@ -1055,6 +1057,7 @@ class Discord final : public app::Concept
         const auto &fonts = context_.fonts;
         const dc::Channel &call = *call_channel();
         const bool direct = call.type == 1;
+        const bool can_stream = !dc::edition::foreground && !direct;
         const voice::Status status = call_status();
         const float x0 = layout::chat_x;
         const float w = 1920 - x0;
@@ -1068,7 +1071,7 @@ class Discord final : public app::Concept
         ui::Hint hints[4];
         int count = 0;
         hints[count++] = {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")};
-        if (!direct)
+        if (can_stream)
             hints[count++] = {ui::Button::l2, status.stream         ? T("Stop Streaming")
                                               : status.stream_armed ? T("Stop Stream")
                                                                     : T("Go Live")};
@@ -1151,7 +1154,7 @@ class Discord final : public app::Concept
 
         const float cx = x0 + w * 0.5f;
         const float cy = 1080 - 84;
-        const float offset = direct ? 64.0f : 112.0f;
+        const float offset = can_stream ? 112.0f : 64.0f;
         if (status.phase != voice::Phase::connected || !status.mic_error.empty())
         {
             const std::string note =
@@ -1167,13 +1170,13 @@ class Discord final : public app::Concept
         const Color stream_fill = status.stream         ? palette::red
                                   : status.stream_armed ? palette::green
                                                         : Color::rgb(0x2b2d31);
-        if (!direct)
+        if (can_stream)
         {
             list.circle(cx, cy, 36, stream_fill);
             draw_screen(list, cx, cy, 30,
                         status.stream || status.stream_armed ? palette::white : palette::muted);
         }
-        if (status.stream || status.stream_armed)
+        if (can_stream && (status.stream || status.stream_armed))
         {
             ui::text(list, fonts.semibold, status.stream ? T("LIVE") : T("Stream ready"), cx,
                      cy - 50, 18, status.stream ? palette::red : palette::green,
@@ -1184,7 +1187,7 @@ class Discord final : public app::Concept
         const ui::GlyphStyle glyphs = ui::GlyphStyle::dark();
         ui::draw_button(list, fonts, glyphs, ui::Button::r2,
                         cx - offset - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
-        if (!direct)
+        if (can_stream)
             ui::draw_button(list, fonts, glyphs, ui::Button::l2,
                             cx - ui::button_width(ui::Button::l2, 24) * 0.5f, cy + 58, 24);
         ui::draw_button(list, fonts, glyphs, ui::Button::triangle,
@@ -1321,29 +1324,41 @@ class Discord final : public app::Concept
                  24, palette::interactive, gfx::Align::center);
 
         float y = card.y + 212;
-        ui::text(list, fonts.semibold, T("SIGN IN FROM A COMPUTER"), left, y, 18,
-                 palette::interactive);
-        const Rect field{left, y + 16, left_w, 72};
-        list.rounded_rect(field, 6, palette::rail);
-        if (!snap_.web_url.empty())
+        if constexpr (dc::edition::foreground)
         {
-            ui::text(list, fonts.semibold, snap_.web_url, field.x + 24, field.y + 48, 32,
-                     palette::header);
-            y = field.y + field.h + 44;
-            ui::text(list, fonts.regular,
-                     T("On a computer on the same network, open this address,"), left, y, 22,
-                     palette::interactive);
-            ui::text(list, fonts.regular, T("then sign in with your email and password."), left,
-                     y + 32, 22, palette::interactive);
+            ui::text(list, fonts.semibold, T("Sign in with Discord"), left, y, 28, palette::header);
+            ui::text(list, fonts.regular, T("Scan the code with Discord on your phone,"), left,
+                     y + 52, 24, palette::normal);
+            ui::text(list, fonts.regular, T("then approve the sign-in on that device."), left,
+                     y + 88, 24, palette::normal);
+            y += 104;
         }
         else
         {
-            const std::string why = snap_.web_error.empty() ? T("Preparing...") : snap_.web_error;
-            label(list, fonts.regular, why, field.x + 24, field.y + 46, 24,
-                  snap_.web_error.empty() ? palette::muted : palette::red, left_w - 48);
-            y = field.y + field.h + 44;
+            ui::text(list, fonts.semibold, T("SIGN IN FROM A COMPUTER"), left, y, 18,
+                     palette::interactive);
+            const Rect field{left, y + 16, left_w, 72};
+            list.rounded_rect(field, 6, palette::rail);
+            if (!snap_.web_url.empty())
+            {
+                ui::text(list, fonts.semibold, snap_.web_url, field.x + 24, field.y + 48, 32,
+                         palette::header);
+                y = field.y + field.h + 44;
+                ui::text(list, fonts.regular,
+                         T("On a computer on the same network, open this address,"), left, y, 22,
+                         palette::interactive);
+                ui::text(list, fonts.regular, T("then sign in with your email and password."), left,
+                         y + 32, 22, palette::interactive);
+            }
+            else
+            {
+                const std::string why =
+                    snap_.web_error.empty() ? T("Preparing...") : snap_.web_error;
+                label(list, fonts.regular, why, field.x + 24, field.y + 46, 24,
+                      snap_.web_error.empty() ? palette::muted : palette::red, left_w - 48);
+                y = field.y + field.h + 44;
+            }
         }
-
         y += 72;
         if (!snap_.pending_user.empty())
         {
@@ -1478,6 +1493,8 @@ class Discord final : public app::Concept
 
     static const char *section_name(Section section)
     {
+        if (dc::edition::foreground && section == Section::streaming)
+            return T("Edition");
         constexpr const char *kNames[] = {"My Account", "Sound & Controls", "Streaming", "About",
                                           "Log Out"};
         return T(kNames[static_cast<int>(section)]);
@@ -1488,7 +1505,7 @@ class Discord final : public app::Concept
         if (section == Section::sound)
             return 4;
         if (section == Section::streaming)
-            return 2;
+            return dc::edition::foreground ? 0 : 2;
         if (section == Section::about)
             return 2;
         return 0;
@@ -1734,6 +1751,16 @@ class Discord final : public app::Concept
         }
         case Section::streaming:
         {
+            if constexpr (dc::edition::foreground)
+            {
+                ui::text(over, fonts.semibold, T("Foreground prerelease"), x, y + 36, 28,
+                         palette::header);
+                ui::text(over, fonts.regular, T("Chat and voice calls run while PSCord is open."),
+                         x, y + 90, 24, palette::normal);
+                ui::text(over, fonts.regular, T("Game streaming is not available in this edition."),
+                         x, y + 134, 22, palette::muted);
+                break;
+            }
             const Rect source{x, y, w, 72};
             ui::text(over, fonts.semibold, T("Stream source"), source.x + 4, source.y + 30, 22,
                      palette::header);
@@ -1779,7 +1806,10 @@ class Discord final : public app::Concept
             ui::text(over, fonts.regular,
                      std::string(T("Version")) + " " + (version_.empty() ? "-" : version_),
                      card.x + 184, card.y + 126, 22, palette::normal);
-            ui::text(over, fonts.regular, T("Updates install automatically when the app opens."),
+            ui::text(over, fonts.regular,
+                     dc::edition::foreground
+                         ? T("Foreground prerelease · Chat and voice")
+                         : T("Updates install automatically when the app opens."),
                      card.x + 184, card.y + 160, 18, palette::muted);
             const Rect join{x, y + 224, w, 88};
             over.rounded_rect(join, 12, palette::sidebar);

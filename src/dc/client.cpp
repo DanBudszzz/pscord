@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Desstann
 // SPDX-License-Identifier: MIT
 #include "dc/client.hpp"
+#include "core/edition.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -22,7 +23,9 @@
 #include "dc/markdown.hpp"
 #include "dc/presence.hpp"
 #include "i18n/i18n.hpp"
+#ifndef PSCORD_FOREGROUND_ONLY
 #include "dc/web_page.hpp"
+#endif
 #include "dc/util/base64.hpp"
 #include "third_party/yyjson/yyjson.h"
 #include "voice/bg_client.hpp"
@@ -662,6 +665,15 @@ void Client::start(const std::string &ca_file, const std::string &session_file,
     worker_ = std::thread([this] { run(); });
 }
 
+#ifdef PSCORD_FOREGROUND_ONLY
+void Client::start_web(uint16_t)
+{
+}
+bool Client::take_pending_token()
+{
+    return false;
+}
+#else
 void Client::start_web(uint16_t port)
 {
     bool ok =
@@ -806,6 +818,8 @@ bool Client::take_pending_token()
     return true;
 }
 
+#endif
+
 bool Client::snapshot_if_newer(uint64_t revision, Snapshot &out)
 {
     std::lock_guard<std::mutex> hold(lock_);
@@ -925,6 +939,8 @@ void Client::notify(const std::string &text)
 
 void Client::remember_voice()
 {
+    if constexpr (edition::foreground)
+        return;
     if (voice_file_.empty())
     {
         return;
@@ -939,6 +955,8 @@ void Client::remember_voice()
 
 void Client::load_remembered_voice()
 {
+    if constexpr (edition::foreground)
+        return;
     if (!voice_channel_.empty() || voice_file_.empty())
     {
         return;
@@ -1341,6 +1359,8 @@ void Client::apply_voice_flags(bool muted, bool deafened)
 
 void Client::toggle_stream()
 {
+    if constexpr (edition::foreground)
+        return;
     post(
         [this, screen = stream_screen_, preset = stream_preset_]
         {
@@ -1424,8 +1444,9 @@ void Client::maybe_start_voice()
     info.channel_id = voice_channel_;
     info.user_id = me_id_;
     voice_armed_session_ = voice_session_;
-    if (voice_guild_.empty())
+    if (edition::foreground || voice_guild_.empty())
     {
+        // The foreground edition also keeps server voice on the in-app engine.
         // The background gateway manages guild voice and guild streams. A private
         // call stays with the session which placed or accepted it.
         auto &engine = voice::Engine::instance();
@@ -1775,7 +1796,8 @@ void Client::run()
     {
         logout_requested_ = false;
         std::string imported;
-        if (token_.empty() && !import_file_.empty() && read_text(import_file_, imported))
+        if (!edition::foreground && token_.empty() && !import_file_.empty() &&
+            read_text(import_file_, imported))
         {
             std::remove(import_file_.c_str());
             if (imported.size() > 1 && imported.front() == '"' && imported.back() == '"')
@@ -1985,7 +2007,8 @@ void Client::run_gateway()
 {
     // The daemon reports the game once this process is gone; it needs the user
     // token before the console closes us, and it may still be starting.
-    voice::bg::set_presence_token(token_);
+    if constexpr (!edition::foreground)
+        voice::bg::set_presence_token(token_);
     load_remembered_voice();
     update(
         [](Snapshot &s)
@@ -2041,7 +2064,8 @@ void Client::run_gateway()
     {
         process_commands();
         voice_watchdog();
-        remote_watchdog();
+        if constexpr (!edition::foreground)
+            remote_watchdog();
         if (logout_requested_)
         {
             ws.close();
@@ -2082,7 +2106,7 @@ void Client::run_gateway()
                          (sequence < 0 ? std::string("null") : std::to_string(sequence)) + "}");
             next_beat = Clock::now() + std::chrono::milliseconds(heartbeat_ms);
         }
-        if (got_ready && Clock::now() >= next_presence)
+        if (!edition::foreground && got_ready && Clock::now() >= next_presence)
         {
             presence::Game game;
             presence::detect(&game);
