@@ -28,7 +28,7 @@ while IFS= read -r -d '' source; do
     sources+=("$source")
 done < <(find "$root/src" -type f \( -name '*.cpp' -o -name '*.c' \) \
     ! -path "$root/src/platform/*" ! -path "$root/src/runtime/*" ! -path "$root/src/dc/*" \
-    ! -path "$root/src/voice/*" ! -path "$root/src/update/*" \
+    ! -path "$root/src/voice/*" ! -path "$root/src/update/*" ! -path "$root/src/stream/*" \
     ! -name main.cpp -print0 | sort -z)
 
 objects=()

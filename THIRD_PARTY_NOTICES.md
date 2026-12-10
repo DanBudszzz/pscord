@@ -91,6 +91,13 @@ published; the RTP packetizer, SRTP framing, DAVE wrapper and session driver
 were rewritten in C++ on this project's websocket, libdave and libsodium
 layers, and are covered by host unit tests.
 
+Foreground Go Live viewing uses [FFmpeg](https://ffmpeg.org/) libavcodec,
+libavutil, and libswscale from the pinned
+[PacBrew ports release v0.40.2](https://github.com/ps5-payload-dev/pacbrew-repo/releases/tag/v0.40.2).
+That build enables GPL and version 3 options (GPL-3.0-or-later)
+and includes [x264](https://www.videolan.org/developers/x264.html) (GPL-2.0-or-later).
+The application uses those ports for H.264 decoding and YUV conversion.
+
 ## Game Base card
 
 `src/gamebase/` is ported from ps5-discord-ng's `src/hbc_patch.c`,

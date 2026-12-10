@@ -2,10 +2,9 @@
 // Copyright (C) 2026 Desstann
 // SPDX-License-Identifier: MIT
 //
-// A streamer is a voice member too: the SFU speaks DAVE for the whole call, so
-// the frames we push must be encrypted for the same MLS group as the speaker's
-// audio. This is the send half of libdave's session manager (no decryptors:
-// nobody sends us media on this connection), following the fork's
+// Go Live is a separate DAVE media session with its own MLS group. Both H.264
+// and stream audio use the sender's key from that group. The MLS transition
+// manager supports publishing and receive-only subscriptions, following the fork's
 // stream_dave.c (MIT, Copyright (c) 2026 geodox) on top of the same C++ API
 // PSCord's voice engine already uses.
 #pragma once
@@ -15,6 +14,11 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace discord::dave
+{
+class IKeyRatchet;
+}
 
 namespace dc::stream
 {
@@ -27,20 +31,32 @@ class StreamDave
     StreamDave(const StreamDave &) = delete;
     StreamDave &operator=(const StreamDave &) = delete;
 
-    // (Re)initialises the MLS group for a stream. Returns the key package to
-    // send as op 26, which is empty when the channel is not encrypted (v0).
+    static int max_version();
+
+    // Initializes one media connection. Returns the op 26 key package for a
+    // nonzero version; media stays blocked until an epoch is activated.
     std::vector<std::uint8_t> init(int version, std::uint64_t group_id,
                                    const std::string &self_user_id, std::uint32_t video_ssrc,
                                    std::uint32_t audio_ssrc);
+    std::vector<std::uint8_t> init_viewer(int version, std::uint64_t group_id,
+                                          const std::string &self_user_id,
+                                          const std::string &publisher);
+    // Only populated for a viewer after the matching MLS transition executes.
+    std::unique_ptr<discord::dave::IKeyRatchet> take_viewer_ratchet();
 
-    // Outcome of a commit/welcome frame, matching the voice gateway's
-    // op 29/30 semantics: `ready` means answer with op 23 (transition ack),
-    // `invalid` means the group must be re-initialised.
+    enum class Change
+    {
+        ignored,
+        ready,   // Acknowledge preparation (op 23), without switching the sender.
+        active,  // The send format/key changed; request a new keyframe.
+        waiting, // No active sender key; the stream has to wait for MLS.
+        invalid  // Report op 31 and send a fresh key package.
+    };
+
     struct Transition
     {
         std::uint16_t id = 0;
-        bool ready = false;
-        bool invalid = false;
+        Change change = Change::ignored;
     };
 
     void add_user(const std::string &user_id);
@@ -49,11 +65,11 @@ class StreamDave
     std::vector<std::uint8_t> proposals(const std::uint8_t *data, std::size_t len);
     Transition on_commit(const std::uint8_t *data, std::size_t len);
     Transition on_welcome(const std::uint8_t *data, std::size_t len);
-    // Op 21: true when the gateway must be told the transition is ready (op 23).
-    bool prepare_transition(std::uint16_t id, int version);
-    void execute_transition(std::uint16_t id);
-    std::vector<std::uint8_t> prepare_epoch(int epoch, int version);
-    // Encrypts one media frame; the RTP/SRTP layers wrap the result afterwards.
+    Transition prepare_transition(std::uint16_t id, int version);
+    Transition execute_transition(std::uint16_t id);
+    std::vector<std::uint8_t> prepare_epoch(std::uint64_t epoch, int version);
+    std::vector<std::uint8_t> recover();
+    // Returns no frame when encryption was negotiated but no epoch is active.
     std::vector<std::uint8_t> encrypt(bool video, std::uint32_t ssrc, const std::uint8_t *frame,
                                       std::size_t len);
     int active_version() const;

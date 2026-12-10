@@ -102,7 +102,18 @@ class ForegroundPackageTests(unittest.TestCase):
             }
             <= files
         )
-        self.assertFalse(any("/gamebase/" in f or "/stream/" in f for f in files))
+        self.assertFalse(any("/gamebase/" in f for f in files))
+        self.assertEqual(
+            {f for f in files if f.startswith("src/stream/")},
+            {
+                "src/stream/rtp_video_receiver.cpp",
+                "src/stream/video_receiver.cpp",
+                "src/stream/stream_diagnostics.cpp",
+                "src/stream/stream_dave.cpp",
+                "src/stream/watch_session.cpp",
+                "src/stream/watch_transport.cpp",
+            },
+        )
         self.assertFalse(
             {
                 "src/voice/bg_client.cpp",

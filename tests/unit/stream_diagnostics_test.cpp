@@ -70,6 +70,15 @@ TEST(StreamMeter, InspectsOnlyAnnexBHeadersAndDistinguishesEncoderHint)
     EXPECT_EQ(meter.read().get(Count::encoder_keyframes), 0u);
 }
 
+TEST(StreamMeter, AStartupUnitCanContainADependentPictureAfterItsHeaders)
+{
+    const std::uint8_t au[] = {0, 0, 1, 0x67, 16, 0, 0, 1, 0x68, 16,
+                               0, 0, 1, 0x65, 19, 0, 0, 1, 0x61, 20};
+    const auto nal = inspect_annex_b(au, sizeof au);
+    EXPECT_TRUE(nal.sps && nal.pps && nal.idr && nal.dependent);
+    EXPECT_FALSE(inspect_annex_b(au, sizeof au - 5).dependent);
+}
+
 TEST(StreamMeter, PartialFragmentedIdrIsNotASentFrame)
 {
     std::vector<std::uint8_t> frame(kMaxRtpPayload * 3, 9);

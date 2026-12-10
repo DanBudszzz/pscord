@@ -178,7 +178,8 @@ NalInfo inspect_annex_b(const std::uint8_t *frame, std::size_t size)
         out.sps |= type == 7;
         out.pps |= type == 8;
         out.idr |= type == 5;
-        if (out.sps && out.pps && out.idr)
+        out.dependent |= (type >= 1 && type <= 4) || (type >= 19 && type <= 21);
+        if (out.sps && out.pps && out.idr && out.dependent)
             break;
     }
     return out;

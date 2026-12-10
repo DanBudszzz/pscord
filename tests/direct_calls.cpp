@@ -9,6 +9,8 @@
 #include "voice/engine.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <thread>
 #include <gtest/gtest.h>
 
 namespace
@@ -27,6 +29,23 @@ std::vector<VoiceState> states;
 std::vector<voice::JoinInfo> starts;
 bool ringable;
 int ring_status, stops, daemon_joins;
+std::vector<std::pair<int, std::string>> watch_commands;
+std::mutex media_lock;
+std::vector<dc::stream::WatchTarget> assignments;
+
+bool wait_for_picture(std::uint8_t sample)
+{
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    do
+    {
+        const auto frame = dc::stream::WatchSession::instance().snapshot().frame;
+        if (frame && frame->rgba.front() == sample)
+            return true;
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
 
 int posts(const std::string &path)
 {
@@ -34,6 +53,24 @@ int posts(const std::string &path)
                                           { return r.method == "POST" && r.path == path; }));
 }
 } // namespace
+
+namespace dc::stream
+{
+std::string run_watch_media(const WatchTarget &target, const WatchCallbacks &callbacks)
+{
+    using namespace std::chrono_literals;
+    {
+        std::lock_guard hold(media_lock);
+        assignments.push_back(target);
+    }
+    const auto sample = target.token == "new-test-key" ? std::uint8_t(83) : std::uint8_t(24);
+    callbacks.picture({2, 1, std::vector<std::uint8_t>(8, sample)});
+    while (callbacks.current())
+        std::this_thread::sleep_for(1ms);
+    callbacks.picture({2, 1, std::vector<std::uint8_t>(8, 255)}); // Cancelled work cannot repaint.
+    return {};
+}
+} // namespace dc::stream
 
 namespace dc::net
 {
@@ -43,7 +80,8 @@ bool WebSocket::send_text(const std::string &text)
     yyjson_doc *doc = yyjson_read(text.data(), text.size(), 0);
     EXPECT_NE(doc, nullptr);
     auto *root = yyjson_doc_get_root(doc);
-    if (yyjson_get_int(yyjson_obj_get(root, "op")) == 4)
+    const auto op = yyjson_get_int(yyjson_obj_get(root, "op"));
+    if (op == 4)
     {
         auto *d = yyjson_obj_get(root, "d");
         auto *g = yyjson_obj_get(d, "guild_id"), *c = yyjson_obj_get(d, "channel_id");
@@ -51,6 +89,12 @@ bool WebSocket::send_text(const std::string &text)
                           yyjson_is_str(c) ? yyjson_get_str(c) : "", yyjson_is_null(g),
                           yyjson_is_null(c), yyjson_get_bool(yyjson_obj_get(d, "self_mute")),
                           yyjson_get_bool(yyjson_obj_get(d, "self_deaf"))});
+    }
+    if (op == 19 || op == 20)
+    {
+        const char *key = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(root, "d"), "stream_key"));
+        EXPECT_NE(key, nullptr);
+        watch_commands.emplace_back(int(op), key ? key : "");
     }
     yyjson_doc_free(doc);
     return true;
@@ -172,6 +216,12 @@ struct DirectCallFixture : testing::Test
     }
     void SetUp() override
     {
+        stream::WatchSession::instance().close();
+        {
+            std::lock_guard hold(media_lock);
+            assignments.clear();
+        }
+        watch_commands.clear();
         requests.clear();
         states.clear();
         starts.clear();
@@ -185,6 +235,11 @@ struct DirectCallFixture : testing::Test
         flush();
         requests.clear();
         states.clear();
+    }
+    void TearDown() override
+    {
+        client.stop_watching();
+        flush();
     }
     Snapshot view()
     {
@@ -232,6 +287,15 @@ struct DirectCallFixture : testing::Test
     {
         client.dm_answer_by_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
         client.voice_watchdog();
+    }
+    void check_viewer()
+    {
+        client.watch_watchdog();
+    }
+    void viewer_timeout()
+    {
+        client.watch_deadline_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        check_viewer();
     }
     bool waiting_for_answer() const
     {
@@ -472,6 +536,172 @@ TEST_F(DirectCallFixture, GuildVoiceStillRoutesByGuildAndIgnoresPrivateServerEve
           R"({"guild_id":"80","endpoint":"guild.invalid","token":"fixture"})");
     ASSERT_EQ(starts.size(), 1u);
     EXPECT_EQ(starts.back().server_id, "80");
+}
+
+TEST_F(DirectCallFixture, SameGuildMoveNeedsAFreshServerAssignment)
+{
+    client.join_voice("80", "81");
+    flush();
+    event("VOICE_SERVER_UPDATE", R"({"guild_id":"80","endpoint":"guild.invalid","token":"first"})");
+    event("VOICE_STATE_UPDATE",
+          R"({"guild_id":"80","channel_id":"81","user_id":"1","session_id":"gs"})");
+    ASSERT_EQ(starts.size(), 1u);
+
+    client.join_voice("80", "82");
+    flush();
+    event("VOICE_STATE_UPDATE",
+          R"({"guild_id":"80","channel_id":"82","user_id":"1","session_id":"gs"})");
+    ASSERT_EQ(starts.size(), 1u) << "The old token is for room 81, not room 82";
+    event("VOICE_SERVER_UPDATE",
+          R"({"guild_id":"80","endpoint":"guild.invalid","token":"second"})");
+    ASSERT_EQ(starts.size(), 2u);
+    EXPECT_EQ(starts.back().channel_id, "82");
+    EXPECT_EQ(starts.back().token, "second");
+}
+
+TEST_F(DirectCallFixture, WatchingDmRequiresStreamingPeerAndBothMatchingAssignments)
+{
+    using Phase = stream::WatchPhase;
+    outgoing();
+    self("10");
+    server("10");
+    client.watch_stream("2");
+    flush();
+    EXPECT_TRUE(watch_commands.empty());
+    event("VOICE_STATE_UPDATE", R"({"channel_id":"10","user_id":"2","self_stream":true})");
+    client.watch_stream("1");
+    client.watch_stream("3");
+    client.watch_stream("2");
+    flush();
+    ASSERT_EQ(watch_commands.size(), 1u);
+    EXPECT_EQ(watch_commands[0], (std::pair<int, std::string>{20, "call:10:2"}));
+    EXPECT_EQ(client.watched_stream().phase, Phase::waiting);
+    event("STREAM_SERVER_UPDATE",
+          R"({"stream_key":"call:10:2","endpoint":"first.discord.media","token":"test-key"})");
+    event("STREAM_CREATE",
+          R"({"stream_key":"call:10:3","rtc_server_id":"700","rtc_channel_id":"702"})");
+    EXPECT_FALSE(client.watched_stream().frame);
+    event("STREAM_CREATE",
+          R"({"stream_key":"call:10:2","rtc_server_id":"701","rtc_channel_id":"702"})");
+    ASSERT_TRUE(wait_for_picture(24));
+    ASSERT_EQ(starts.size(), 1u);
+    EXPECT_EQ(client.watched_stream().phase, Phase::playing);
+    {
+        std::lock_guard hold(media_lock);
+        ASSERT_EQ(assignments.size(), 1u);
+        EXPECT_EQ(assignments.front().publisher, "2");
+        EXPECT_EQ(assignments.front().rtc_server, "701");
+        EXPECT_EQ(assignments.front().session, "sample-session");
+    }
+    event("STREAM_DELETE", R"({"stream_key":"call:10:2","reason":"stream_ended"})");
+    EXPECT_EQ(client.watched_stream().phase, Phase::ended);
+    EXPECT_FALSE(client.watched_stream().frame);
+    EXPECT_EQ(view().voice_channel_id, "10");
+    EXPECT_EQ(watch_commands.size(), 1u);
+}
+
+TEST_F(DirectCallFixture, GuildWatchReassignsAndStopsWithoutLeavingTheCall)
+{
+    using Phase = stream::WatchPhase;
+    add_phone_rooms();
+    client.join_voice("80", "81");
+    flush();
+    event("VOICE_STATE_UPDATE",
+          R"({"guild_id":"80","channel_id":"81","user_id":"1","session_id":"guild-session"})");
+    event("VOICE_SERVER_UPDATE",
+          R"({"guild_id":"80","endpoint":"voice.invalid","token":"voice-key"})");
+    event("VOICE_STATE_UPDATE",
+          R"({"guild_id":"80","channel_id":"81","user_id":"7","self_stream":true})");
+    client.watch_stream("7");
+    flush();
+    ASSERT_EQ(watch_commands.size(), 1u);
+    EXPECT_EQ(watch_commands[0], (std::pair<int, std::string>{20, "guild:80:81:7"}));
+    event("STREAM_CREATE",
+          R"({"stream_key":"guild:80:81:7","rtc_server_id":"901","rtc_channel_id":"902"})");
+    event("STREAM_SERVER_UPDATE",
+          R"({"stream_key":"guild:80:81:7","endpoint":"first.discord.media","token":"test-key"})");
+    ASSERT_TRUE(wait_for_picture(24));
+    event("STREAM_SERVER_UPDATE", R"({"stream_key":"guild:80:81:7","endpoint":null})");
+    EXPECT_EQ(client.watched_stream().phase, Phase::waiting);
+    EXPECT_FALSE(client.watched_stream().frame);
+    event("STREAM_SERVER_UPDATE",
+          R"({"stream_key":"guild:80:81:7","endpoint":"second.discord.media"})");
+    EXPECT_EQ(client.watched_stream().phase, Phase::waiting);
+    event(
+        "STREAM_SERVER_UPDATE",
+        R"({"stream_key":"guild:80:81:7","endpoint":"second.discord.media","token":"new-test-key"})");
+    ASSERT_TRUE(wait_for_picture(83));
+    client.stop_watching();
+    flush();
+    event("STREAM_SERVER_UPDATE",
+          R"({"stream_key":"guild:80:81:7","endpoint":"first.discord.media","token":"test-key"})");
+    EXPECT_EQ(client.watched_stream().phase, Phase::idle);
+    EXPECT_FALSE(client.watched_stream().frame);
+    EXPECT_EQ(view().voice_channel_id, "81");
+    EXPECT_EQ(starts.size(), 1u);
+    ASSERT_EQ(watch_commands.size(), 2u);
+    EXPECT_EQ(watch_commands[1], (std::pair<int, std::string>{19, "guild:80:81:7"}));
+}
+
+TEST_F(DirectCallFixture, WatchingTimesOutOrEndsWhenThePeerStopsStreaming)
+{
+    using Phase = stream::WatchPhase;
+    outgoing();
+    self("10");
+    server("10");
+    event("VOICE_STATE_UPDATE", R"({"channel_id":"10","user_id":"2","self_stream":true})");
+    client.watch_stream("2");
+    flush();
+    viewer_timeout();
+    EXPECT_EQ(client.watched_stream().phase, Phase::failed);
+    EXPECT_FALSE(client.watched_stream().frame);
+    client.watch_stream("2");
+    flush();
+    event("VOICE_STATE_UPDATE", R"({"channel_id":"10","user_id":"2","self_stream":false})");
+    check_viewer();
+    EXPECT_EQ(client.watched_stream().phase, Phase::ended);
+    EXPECT_EQ(view().voice_channel_id, "10");
+}
+
+TEST_F(DirectCallFixture, GuildServerWithdrawalWaitsForACompleteReplacement)
+{
+    client.join_voice("80", "81");
+    flush();
+    event("VOICE_STATE_UPDATE",
+          R"({"guild_id":"80","channel_id":"81","user_id":"1","session_id":"gs"})");
+    event("VOICE_SERVER_UPDATE", R"({"guild_id":"80","endpoint":"old.invalid","token":"old"})");
+    ASSERT_EQ(starts.size(), 1u);
+
+    const int before = stops;
+    event("VOICE_SERVER_UPDATE", R"({"guild_id":"80","endpoint":null,"token":"pending"})");
+    EXPECT_EQ(stops, before + 1);
+    EXPECT_EQ(view().voice_channel_id, "81");
+    EXPECT_EQ(starts.size(), 1u) << "A null endpoint is not an assignment";
+    event("VOICE_SERVER_UPDATE", R"({"guild_id":"80","endpoint":"new.invalid"})");
+    ASSERT_EQ(starts.size(), 1u) << "Incomplete updates must not be combined";
+    event("VOICE_SERVER_UPDATE", R"({"guild_id":"80","endpoint":"new.invalid","token":"new"})");
+    ASSERT_EQ(starts.size(), 2u);
+    EXPECT_EQ(starts.back().endpoint, "new.invalid");
+    EXPECT_EQ(starts.back().token, "new");
+    EXPECT_EQ(starts.back().session_id, "gs");
+}
+
+TEST_F(DirectCallFixture, IncompletePrivateAssignmentDoesNotDropAnAnsweredCall)
+{
+    incoming();
+    client.respond_to_call("10", "100", true);
+    flush();
+    self("10");
+    server("10");
+    ASSERT_EQ(starts.size(), 1u);
+
+    const int before = stops;
+    event("VOICE_SERVER_UPDATE", R"({"channel_id":"10","endpoint":"other.invalid"})");
+    event("VOICE_SERVER_UPDATE", R"({"channel_id":"10","token":"incomplete"})");
+    server("10");
+    EXPECT_EQ(stops, before);
+    EXPECT_EQ(starts.size(), 1u);
+    EXPECT_EQ(view().voice_channel_id, "10");
 }
 
 TEST_F(DirectCallFixture, AnswerCanArriveAfterRingingStops)

@@ -25,6 +25,28 @@ namespace dc
 namespace
 {
 
+stream::WatchSnapshot preview_watch;
+std::string preview_watch_phase;
+
+std::shared_ptr<const stream::WatchFrame> preview_picture(bool alternate)
+{
+    stream::WatchFrame picture;
+    picture.width = 320;
+    picture.height = 180;
+    picture.rgba.resize(320 * 180 * 4);
+    for (int y = 0; y < 180; ++y)
+        for (int x = 0; x < 320; ++x)
+        {
+            const auto i = std::size_t(y * 320 + x) * 4;
+            const bool tile = ((x / 40) + (y / 30)) % 2 == 0;
+            picture.rgba[i] = alternate ? 212 : 44;
+            picture.rgba[i + 1] = tile ? 132 : 203;
+            picture.rgba[i + 2] = alternate ? 72 : 210;
+            picture.rgba[i + 3] = 255;
+        }
+    return std::make_shared<const stream::WatchFrame>(std::move(picture));
+}
+
 std::string avatar(int n)
 {
     return "https://cdn.discordapp.com/embed/avatars/" + std::to_string(n) + ".png";
@@ -114,6 +136,11 @@ Snapshot sample()
                                         {"Mert", "Mert", avatar(0), true},
                                         {"andy", "andy", avatar(1)},
                                         {"SMALL ARIAN", "SMALL ARIAN", avatar(2), true, true}};
+    if (const char *watch = std::getenv("PREVIEW_WATCH_STREAM"))
+    {
+        home.channels.back().voice_users[1].streaming = true;
+        home.channels.back().voice_users[2].streaming = std::strcmp(watch, "two") == 0;
+    }
     s.voice_guild_id = "g1";
     s.voice_channel_id = "1014";
     home.channels[2].rules = true;
@@ -385,12 +412,59 @@ void Client::respond_to_call(const std::string &channel_id, const std::string &m
 
 void Client::leave_voice()
 {
+    stop_watching();
     update(
         [](Snapshot &s)
         {
             s.voice_guild_id.clear();
             s.voice_channel_id.clear();
         });
+}
+
+void Client::watch_stream(const std::string &publisher)
+{
+    preview_watch.name = publisher;
+    preview_watch.phase = stream::WatchPhase::connecting;
+    preview_watch.detail.clear();
+    preview_watch_phase.clear();
+    ++preview_watch.revision;
+}
+
+void Client::stop_watching()
+{
+    const auto revision = preview_watch.revision + 1;
+    preview_watch = {};
+    preview_watch.revision = revision;
+}
+
+stream::WatchSnapshot Client::watched_stream() const
+{
+    using Phase = stream::WatchPhase;
+    const char *requested = std::getenv("PREVIEW_WATCH_FRAME");
+    const std::string next = requested ? requested : "first";
+    if (preview_watch.phase != Phase::idle && next != preview_watch_phase)
+    {
+        preview_watch_phase = next;
+        preview_watch.paused = next == "paused";
+        if (next == "ended")
+        {
+            preview_watch.phase = Phase::ended;
+            preview_watch.frame.reset();
+            preview_watch.detail = "The streamer stopped sharing.";
+        }
+        else if (next == "waiting" || preview_watch.paused)
+        {
+            preview_watch.phase = Phase::connecting;
+            preview_watch.frame.reset();
+        }
+        else
+        {
+            preview_watch.phase = Phase::playing;
+            preview_watch.frame = preview_picture(next == "second");
+        }
+        ++preview_watch.revision;
+    }
+    return preview_watch;
 }
 
 Media &Media::instance()

@@ -465,6 +465,7 @@ class Discord final : public app::Concept
         images_.update();
         if (dc::Client::instance().snapshot_if_newer(snap_.revision, snap_))
             refresh();
+        sync_watch(input.focus_lost);
         if constexpr (dc::edition::foreground)
         {
             const bool revoke =
@@ -537,6 +538,7 @@ class Discord final : public app::Concept
         }
         if (input.is_pressed(Action::menu))
         {
+            close_watch_panel();
             settings_open_ = true;
             settings_section_ = 0;
             settings_content_ = false;
@@ -545,6 +547,7 @@ class Discord final : public app::Concept
         }
         if (input.is_pressed(Action::north) && !snap_.voice_channel_id.empty())
         {
+            close_watch_panel();
             dc::Client::instance().leave_voice();
             call_view_ = false;
             feedback.play(audio::Cue::back);
@@ -552,7 +555,10 @@ class Discord final : public app::Concept
         }
         if (input.is_pressed(Action::back) && in_call_view())
         {
-            call_view_ = false;
+            if (choosing_stream_ || watch_open())
+                close_watch_panel();
+            else
+                call_view_ = false;
             feedback.play(audio::Cue::back);
             return;
         }
@@ -576,6 +582,8 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::select);
             return;
         }
+        if (update_watch(input, dt, feedback))
+            return;
         // A forum channel takes posts, not messages: write inside a post instead.
         if (input.is_pressed(Action::west) && !snap_.channel_id.empty() && !in_post_list())
         {
@@ -625,6 +633,119 @@ class Discord final : public app::Concept
 
   private:
     // ---- input ------------------------------------------------------------
+
+    bool watch_open() const
+    {
+        return watch_.phase != dc::stream::WatchPhase::idle;
+    }
+
+    void close_watch_panel()
+    {
+        choosing_stream_ = false;
+        if (watch_open() && !dismissed_watch_)
+        {
+            dc::Client::instance().stop_watching();
+            dismissed_watch_ = true;
+        }
+        watch_ = {};
+        watch_texture_.clear();
+    }
+
+    void sync_watch(bool lost_focus)
+    {
+        const auto latest = dc::Client::instance().watched_stream();
+        if (latest.phase == dc::stream::WatchPhase::idle)
+            dismissed_watch_ = false;
+        if (!dismissed_watch_)
+            watch_ = latest;
+        if (lost_focus || !in_call_view() || snap_.state != dc::State::ready)
+        {
+            if (choosing_stream_ || watch_open())
+                close_watch_panel();
+            return;
+        }
+        watch_texture_.sync(watch_);
+    }
+
+    bool has_watchable_stream(const dc::Channel &call) const
+    {
+        return (call.type == 1 || call.type == 2) &&
+               std::any_of(call.voice_users.begin(), call.voice_users.end(),
+                           [&](const auto &user) {
+                               return user.streaming && !user.id.empty() && user.id != snap_.me_id;
+                           });
+    }
+
+    void refresh_stream_choices(const dc::Channel &call)
+    {
+        const auto focus = stream_list_.focus();
+        const auto previous = focus >= 0 && std::size_t(focus) < stream_ids_.size()
+                                  ? stream_ids_[std::size_t(focus)]
+                                  : std::string{};
+        std::vector<ui::ListItem> items;
+        stream_ids_.clear();
+        for (const auto &user : call.voice_users)
+            if (user.streaming && !user.id.empty() && user.id != snap_.me_id)
+            {
+                stream_ids_.push_back(user.id);
+                ui::ListItem item;
+                item.title = user.name.empty() ? T("Voice participant") : user.name;
+                item.chevron = true;
+                items.push_back(std::move(item));
+            }
+        stream_list_.set_items(std::move(items));
+        const auto next = std::find(stream_ids_.begin(), stream_ids_.end(), previous);
+        stream_list_.set_focus(next == stream_ids_.end() ? 0 : int(next - stream_ids_.begin()));
+        stream_list_revision_ = snap_.revision;
+    }
+
+    bool update_watch(const InputFrame &input, float dt, app::Feedback &feedback)
+    {
+        if (!in_call_view())
+            return false;
+        if (watch_open())
+            return true; // Call controls above remain available while watching.
+        const auto &call = *call_channel();
+        if (!choosing_stream_ && input.is_pressed(Action::west) && has_watchable_stream(call))
+        {
+            refresh_stream_choices(call);
+            if (stream_ids_.size() == 1)
+            {
+                dc::Client::instance().watch_stream(stream_ids_.front());
+                feedback.play(audio::Cue::select);
+            }
+            else
+            {
+                choosing_stream_ = true;
+                stream_list_.style.theme = ui::themes()[0];
+                stream_list_.style.row_height = 68;
+                stream_list_.style.dividers = true;
+                stream_list_.style.reduced_motion = context_.settings.reduced_motion;
+                stream_list_.set_bounds(watch_picker_bounds());
+                stream_list_.enter();
+                feedback.play(audio::Cue::open);
+            }
+            return true;
+        }
+        if (!choosing_stream_)
+            return false;
+        if (snap_.revision != stream_list_revision_)
+            refresh_stream_choices(call);
+        if (stream_ids_.empty())
+        {
+            choosing_stream_ = false;
+            return true;
+        }
+        stream_list_.update(dt);
+        if (stream_list_.handle(input, feedback) == ui::Event::activated)
+        {
+            const int chosen = stream_list_.focus();
+            if (chosen >= 0 && std::size_t(chosen) < stream_ids_.size())
+                dc::Client::instance().watch_stream(stream_ids_[std::size_t(chosen)]);
+            choosing_stream_ = false;
+        }
+        return true;
+    }
 
     bool show_invite() const
     {
@@ -1076,6 +1197,49 @@ class Discord final : public app::Concept
         return call_view_ && call_channel() != nullptr;
     }
 
+    static Rect watch_picker_bounds()
+    {
+        constexpr float w = 640;
+        return {(layout::chat_x + 1920 - w) * 0.5f, 232, w, 525};
+    }
+
+    void draw_watch(gfx::DrawList &list, Rect area) const
+    {
+        const auto &fonts = context_.fonts;
+        const float cx = area.x + area.w * 0.5f;
+        if (choosing_stream_)
+        {
+            const auto bounds = watch_picker_bounds();
+            ui::text(list, fonts.semibold, T("Watch Stream"), bounds.x, bounds.y - 28, 34,
+                     palette::header);
+            ui::Canvas canvas{list, fonts, 0, clock_};
+            stream_list_.draw(canvas);
+            return;
+        }
+        const auto title = T("Watching %s", watch_.name);
+        ui::text(list, fonts.semibold, fonts.semibold.font->fit(title, 26, area.w), cx, area.y + 26,
+                 26, palette::header, gfx::Align::center);
+        area.y += 48;
+        area.h -= 48;
+        if (const auto texture = watch_texture_.texture())
+        {
+            list.image(texture, watch_texture_.fit(area), gfx::kFullUv, palette::white);
+            return;
+        }
+        using Phase = dc::stream::WatchPhase;
+        const bool finished = watch_.phase == Phase::ended || watch_.phase == Phase::failed;
+        const char *state = finished        ? (watch_.phase == Phase::ended ? T("Stream ended")
+                                                                            : T("Couldn’t watch stream"))
+                            : watch_.paused ? T("Stream paused")
+                            : watch_.phase == Phase::waiting ? T("Requesting stream…")
+                                                             : T("Waiting for video…");
+        const float cy = area.y + area.h * 0.5f;
+        ui::text(list, fonts.semibold, state, cx, cy, 32, palette::header, gfx::Align::center);
+        if (finished && !watch_.detail.empty())
+            ui::text(list, fonts.regular, fonts.regular.font->fit(watch_.detail, 22, area.w - 48),
+                     cx, cy + 40, 22, palette::muted, gfx::Align::center);
+    }
+
     // The call screen: a tile per person, the microphone and leave buttons below.
     void draw_call(gfx::DrawList &list) const
     {
@@ -1083,6 +1247,8 @@ class Discord final : public app::Concept
         const dc::Channel &call = *call_channel();
         const bool direct = call.type == 1;
         const bool can_stream = !dc::edition::foreground && !direct;
+        const bool watching = watch_open() || choosing_stream_;
+        const bool can_watch = !watching && has_watchable_stream(call);
         const voice::Status status = call_status();
         const float x0 = layout::chat_x;
         const float w = 1920 - x0;
@@ -1092,8 +1258,7 @@ class Discord final : public app::Concept
             draw_avatar(list, call.icon_url, x0 + 42, 36, 18, call.id, call.name);
         else
             discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
-        label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header, 700);
-        ui::Hint hints[4];
+        ui::Hint hints[5];
         int count = 0;
         hints[count++] = {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")};
         if (can_stream)
@@ -1101,7 +1266,13 @@ class Discord final : public app::Concept
                                               : status.stream_armed ? T("Stop Stream")
                                                                     : T("Go Live")};
         hints[count++] = {ui::Button::triangle, direct ? T("Hang up") : T("Leave")};
-        hints[count++] = {ui::Button::circle, T("Back")};
+        if (choosing_stream_)
+            hints[count++] = {ui::Button::cross, T("Watch Stream")};
+        else if (can_watch)
+            hints[count++] = {ui::Button::square, T("Watch Stream")};
+        hints[count++] = {ui::Button::circle, choosing_stream_ ? T("Cancel")
+                                              : watch_open()   ? T("Stop watching")
+                                                               : T("Back")};
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
         hint_layout.text_size = 20;
@@ -1109,6 +1280,9 @@ class Discord final : public app::Concept
         hint_layout.item_gap = 28;
         ui::GlyphStyle style = ui::GlyphStyle::dark();
         style.label = palette::muted;
+        const float hints_w = ui::measure_hints(fonts, hints, count, hint_layout);
+        label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header,
+              std::max(0.0f, w - 126 - hints_w));
         ui::draw_hints(list, fonts, style, hints, count, 1920 - 24, true, hint_layout);
 
         const std::vector<dc::VoiceUser> &people = call.voice_users;
@@ -1130,7 +1304,11 @@ class Discord final : public app::Concept
         const float grid_h = tile_h * static_cast<float>(rows) + gap * static_cast<float>(rows - 1);
         const float top = area_y + (area_h - grid_h) * 0.5f;
         const bool waiting = waiting_for_dm_peer(call);
-        if (waiting)
+        if (watching)
+        {
+            draw_watch(list, {area_x, area_y, area_w, area_h});
+        }
+        else if (waiting)
         {
             const float cx = area_x + area_w * 0.5f;
             const float cy = area_y + area_h * 0.5f;
@@ -1142,7 +1320,7 @@ class Discord final : public app::Concept
                      call.call.ringing_peer ? T("Ringing…") : T("Waiting for the other person"), cx,
                      cy + 119, 24, palette::muted, gfx::Align::center);
         }
-        for (int i = 0; !waiting && i < static_cast<int>(people.size()); ++i)
+        for (int i = 0; !watching && !waiting && i < static_cast<int>(people.size()); ++i)
         {
             const dc::VoiceUser &u = people[static_cast<std::size_t>(i)];
             const int row = i / cols;
@@ -1168,6 +1346,13 @@ class Discord final : public app::Concept
                               Color::rgb(0x000000, 0.45f));
             label(list, fonts.semibold, name, tile.x + 24, tile.y + tile.h - 23, 20, palette::white,
                   pill_w - 24);
+            if (u.streaming && tile.w >= 156 && tile.h >= 96)
+            {
+                const Rect badge{tile.x + tile.w - 86, tile.y + 12, 74, 32};
+                list.rounded_rect(badge, 6, palette::panel);
+                ui::text(list, fonts.semibold, T("LIVE"), badge.x + badge.w * 0.5f, badge.y + 22,
+                         18, palette::white, gfx::Align::center);
+            }
             if (muted || u.deafened)
             {
                 const float cx = tile.x + tile.w - 34;
@@ -1179,13 +1364,16 @@ class Discord final : public app::Concept
 
         const float cx = x0 + w * 0.5f;
         const float cy = 1080 - 84;
-        const float offset = can_stream ? 112.0f : 64.0f;
+        const float offset = can_stream || can_watch ? 112.0f : 64.0f;
         if (status.phase != voice::Phase::connected || !status.mic_error.empty())
         {
-            const std::string note =
+            std::string note =
                 status.phase != voice::Phase::connected ? status.text : status.mic_error;
-            ui::text(list, fonts.regular, note, cx, cy - 64, 20, palette::muted,
-                     gfx::Align::center);
+            if (note.empty() && !waiting)
+                note = T("Connecting to voice…");
+            const auto fitted = fonts.regular.font->fit(note, 20, area_w);
+            const Color tone = status.phase == voice::Phase::failed ? palette::red : palette::muted;
+            ui::text(list, fonts.regular, fitted, cx, cy - 64, 20, tone, gfx::Align::center);
         }
         // Microphone, Go Live, leave. Go Live is white when off, green when
         // armed for the next game, red while it is publishing.
@@ -1195,7 +1383,12 @@ class Discord final : public app::Concept
         const Color stream_fill = status.stream         ? palette::red
                                   : status.stream_armed ? palette::green
                                                         : Color::rgb(0x2b2d31);
-        if (can_stream)
+        if (can_watch)
+        {
+            list.circle(cx, cy, 36, palette::blurple_deep);
+            draw_screen(list, cx, cy, 30, palette::white);
+        }
+        else if (can_stream)
         {
             list.circle(cx, cy, 36, stream_fill);
             draw_screen(list, cx, cy, 30,
@@ -1212,9 +1405,12 @@ class Discord final : public app::Concept
         const ui::GlyphStyle glyphs = ui::GlyphStyle::dark();
         ui::draw_button(list, fonts, glyphs, ui::Button::r2,
                         cx - offset - ui::button_width(ui::Button::r2, 24) * 0.5f, cy + 58, 24);
-        if (can_stream)
-            ui::draw_button(list, fonts, glyphs, ui::Button::l2,
-                            cx - ui::button_width(ui::Button::l2, 24) * 0.5f, cy + 58, 24);
+        if (can_watch || can_stream)
+        {
+            const auto button = can_watch ? ui::Button::square : ui::Button::l2;
+            ui::draw_button(list, fonts, glyphs, button, cx - ui::button_width(button, 24) * 0.5f,
+                            cy + 58, 24);
+        }
         ui::draw_button(list, fonts, glyphs, ui::Button::triangle,
                         cx + offset - ui::button_width(ui::Button::triangle, 24) * 0.5f, cy + 58,
                         24);
@@ -1614,8 +1810,9 @@ class Discord final : public app::Concept
     {
         const Section section = static_cast<Section>(settings_section_);
         const int rows = section_rows(section);
-        if (!settings_content_)
+        if (!settings_content_ || rows == 0)
         {
+            settings_content_ = false;
             const int count = static_cast<int>(Section::count);
             if (input.nav == Direction::up || input.nav == Direction::down)
             {
@@ -2143,7 +2340,7 @@ class Discord final : public app::Concept
         list.line(x, layout::header_h, x + w, layout::header_h, 2, palette::divider);
 
         const auto &items = channels();
-        const bool focused = column_ == Column::channels;
+        const bool focused = column_ == Column::channels && !choosing_stream_ && !watch_open();
         const float top = layout::header_h + 12;
         const float bottom = 1080 - layout::panel_h - voice_panel_height() - 8;
         auto row_height = [&](const dc::Channel &c)
@@ -3104,6 +3301,13 @@ class Discord final : public app::Concept
     std::string draft_;
     ui::Keyboard keys_;
     Images images_;
+    dc::stream::WatchSnapshot watch_;
+    discord::WatchTexture watch_texture_;
+    ui::ListView stream_list_;
+    std::vector<std::string> stream_ids_;
+    std::uint64_t stream_list_revision_ = 0;
+    bool choosing_stream_ = false;
+    bool dismissed_watch_ = false;
     std::string rich_channel_;
     mutable std::unordered_map<std::string, RichText> rich_;
 };

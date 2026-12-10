@@ -1153,17 +1153,16 @@ void Client::begin_voice(const std::string &guild, const std::string &channel)
 {
     if (channel.empty() || (guild == voice_guild_ && channel == voice_channel_))
         return;
+    if (!watch_route_.expected.empty())
+        end_watch(true);
     if (!voice_channel_.empty() && (guild.empty() || voice_guild_.empty()))
         end_voice(true);
     if (!guild.empty())
         voice::bg::leave(nullptr);
     voice::Engine::instance().stop();
-    // A move within one guild can reuse its server token. Two DMs never can.
-    if (guild.empty() || guild != voice_guild_)
-    {
-        voice_token_.clear();
-        voice_endpoint_.clear();
-    }
+    // Discord issues a new token on a channel change, even at the same endpoint.
+    voice_token_.clear();
+    voice_endpoint_.clear();
     voice_guild_ = guild;
     voice_channel_ = channel;
     voice_session_.clear();
@@ -1183,6 +1182,8 @@ void Client::begin_voice(const std::string &guild, const std::string &channel)
 
 void Client::end_voice(bool send_leave)
 {
+    if (!watch_route_.expected.empty())
+        end_watch(true);
     if (presence_yielded_)
     {
         voice::bg::set_stream_auto(false, nullptr);
@@ -1215,6 +1216,158 @@ void Client::end_voice(bool send_leave)
 void Client::leave_voice()
 {
     post([this] { end_voice(true); });
+}
+
+void Client::watch_stream(const std::string &publisher)
+{
+    post(
+        [this, publisher]
+        {
+            std::string name;
+            {
+                std::lock_guard hold(lock_);
+                const Channel *call = find_channel(state_, voice_channel_);
+                if (!gateway_ || state_.state != State::ready || voice_session_.empty() ||
+                    voice_armed_session_ != voice_session_ || publisher.empty() ||
+                    publisher == me_id_ || !call || (call->type != 1 && call->type != 2))
+                    return;
+                const auto peer = std::find_if(call->voice_users.begin(), call->voice_users.end(),
+                                               [&](const VoiceUser &v)
+                                               { return v.id == publisher && v.streaming; });
+                if (peer == call->voice_users.end())
+                    return;
+                name = peer->name.empty() ? i18n::T("Stream") : peer->name;
+            }
+            if (watch_publisher_ == publisher && watch_channel_ == voice_channel_ &&
+                watch_voice_session_ == voice_session_)
+                return;
+            if (!watch_route_.expected.empty())
+                end_watch(true);
+            watch_route_.request(voice_guild_, voice_channel_, publisher);
+            watch_publisher_ = publisher;
+            watch_channel_ = voice_channel_;
+            watch_voice_session_ = voice_session_;
+            watch_deadline_ = Clock::now() + std::chrono::seconds(15);
+            stream::WatchSession::instance().select(std::move(name));
+            if (!gateway_send("{\"op\":20,\"d\":{\"stream_key\":\"" +
+                              json_escape(watch_route_.expected) + "\"}}"))
+                end_watch(false, stream::WatchPhase::failed,
+                          i18n::T("Could not request the stream."));
+        });
+}
+
+void Client::stop_watching()
+{
+    post([this] { end_watch(true); });
+}
+
+stream::WatchSnapshot Client::watched_stream() const
+{
+    return stream::WatchSession::instance().snapshot();
+}
+
+void Client::end_watch(bool tell_gateway, stream::WatchPhase phase, const std::string &detail)
+{
+    if (tell_gateway && !watch_route_.expected.empty())
+        gateway_send("{\"op\":19,\"d\":{\"stream_key\":\"" + json_escape(watch_route_.expected) +
+                     "\"}}");
+    watch_route_ = {};
+    watch_target_.reset();
+    watch_publisher_.clear();
+    watch_channel_.clear();
+    watch_voice_session_.clear();
+    watch_paused_ = false;
+    stream::WatchSession::instance().close(phase, detail);
+}
+
+void Client::maybe_start_watch()
+{
+    if (!watch_route_.ready() || watch_route_.rtc_channel.empty() ||
+        watch_channel_ != voice_channel_ || watch_voice_session_ != voice_session_)
+        return;
+    const stream::WatchTarget target{watch_route_.endpoint,   watch_route_.token,
+                                     watch_route_.rtc_server, watch_route_.rtc_channel,
+                                     watch_voice_session_,    me_id_,
+                                     watch_publisher_};
+    if (watch_target_ == target)
+        return;
+    watch_target_ = target;
+    auto &media = stream::WatchSession::instance();
+    media.set_paused(watch_paused_);
+    media.start(target);
+}
+
+void Client::watch_event(const std::string &type, const void *data)
+{
+    auto *d = static_cast<yyjson_val *>(const_cast<void *>(data));
+    const std::string key = str(d, "stream_key");
+    if (!watch_route_.matches(key))
+        return;
+    if (type == "STREAM_DELETE")
+    {
+        const std::string reason = str(d, "reason");
+        if (reason == "unauthorized" || reason == "stream_full" ||
+            reason == "safety_guild_rate_limited")
+            end_watch(false, stream::WatchPhase::failed,
+                      i18n::T("Discord would not let you watch."));
+        else
+            end_watch(false, stream::WatchPhase::ended, i18n::T("Stream ended."));
+        return;
+    }
+    if (auto *paused = yyjson_obj_get(d, "paused"); yyjson_is_bool(paused))
+    {
+        watch_paused_ = yyjson_get_bool(paused);
+        stream::WatchSession::instance().set_paused(watch_paused_);
+    }
+    if (type == "STREAM_CREATE")
+    {
+        const std::string server = str(d, "rtc_server_id");
+        const std::string channel = str(d, "rtc_channel_id");
+        if (!server.empty() && !channel.empty())
+            watch_route_.announce(key, server, channel);
+    }
+    else if (type == "STREAM_SERVER_UPDATE")
+    {
+        if (yyjson_is_null(yyjson_obj_get(d, "endpoint")))
+        {
+            watch_route_.assign(key, {}, {}); // Never combine a new host with an old token.
+            watch_target_.reset();
+            watch_deadline_ = Clock::now() + std::chrono::seconds(15);
+            stream::WatchSession::instance().wait_for_server();
+            return;
+        }
+        const std::string host = str(d, "endpoint"), token = str(d, "token");
+        if (!host.empty() && !token.empty())
+            watch_route_.assign(key, host, token);
+    }
+    maybe_start_watch();
+}
+
+void Client::watch_watchdog()
+{
+    if (watch_route_.expected.empty())
+        return;
+    bool allowed = false;
+    {
+        std::lock_guard hold(lock_);
+        const Channel *call = find_channel(state_, watch_channel_);
+        allowed =
+            state_.state == State::ready && watch_channel_ == voice_channel_ &&
+            watch_voice_session_ == voice_session_ && voice_armed_session_ == voice_session_ &&
+            call &&
+            std::any_of(call->voice_users.begin(), call->voice_users.end(), [&](const VoiceUser &v)
+                        { return v.id == watch_publisher_ && v.streaming; });
+    }
+    if (!allowed)
+        end_watch(true, stream::WatchPhase::ended, i18n::T("Stream ended."));
+    else if (!watch_target_ && Clock::now() >= watch_deadline_)
+        end_watch(true, stream::WatchPhase::failed, i18n::T("The stream server did not answer."));
+    else if (watch_target_)
+    {
+        const auto media = watched_stream();
+        if (media.phase == stream::WatchPhase::failed)
+            end_watch(true, media.phase, media.detail);
+    }
 }
 
 void Client::call_error(const std::string &channel, const std::string &reason)
@@ -1563,6 +1716,7 @@ void Client::voice_state(const void *state, const std::string &guild_id)
     }
     joined.muted = muted;
     joined.deafened = deafened;
+    joined.streaming = yyjson_get_bool(yyjson_obj_get(d, "self_stream"));
     bool peer_left = false;
     update(
         [&](Snapshot &s)
@@ -2081,12 +2235,14 @@ void Client::run_gateway()
     net::WebSocket ws;
     struct Attach
     {
-        void *&slot;
+        Client &client;
         ~Attach()
         {
-            slot = nullptr;
+            client.gateway_ = nullptr;
+            if (!client.watch_route_.expected.empty())
+                client.end_watch(false);
         }
-    } attach{gateway_};
+    } attach{*this};
     gateway_ = &ws;
     if (!ws.connect("wss://gateway.discord.gg/?v=9&encoding=json",
                     {{"Origin", "https://discord.com"}, {"User-Agent", kUserAgent}}))
@@ -2126,6 +2282,7 @@ void Client::run_gateway()
     {
         process_commands();
         voice_watchdog();
+        watch_watchdog();
         if constexpr (!edition::foreground)
             remote_watchdog();
         if (logout_requested_)
@@ -2316,12 +2473,9 @@ void Client::run_gateway()
     }
 }
 
-void Client::gateway_send(const std::string &text)
+bool Client::gateway_send(const std::string &text)
 {
-    if (gateway_)
-    {
-        static_cast<net::WebSocket *>(gateway_)->send_text(text);
-    }
+    return gateway_ && static_cast<net::WebSocket *>(gateway_)->send_text(text);
 }
 
 void Client::request_members(const std::string &guild_id, const std::vector<std::string> &user_ids)
@@ -2564,6 +2718,7 @@ void Client::call_event(const std::string &type, const void *data)
                     person.avatar_url = person.id == me_id_ ? s.me_avatar : c->icon_url;
                     person.muted = yyjson_get_bool(yyjson_obj_get(v, "self_mute"));
                     person.deafened = yyjson_get_bool(yyjson_obj_get(v, "self_deaf"));
+                    person.streaming = yyjson_get_bool(yyjson_obj_get(v, "self_stream"));
                     c->voice_users.push_back(std::move(person));
                 }
             }
@@ -2836,6 +2991,7 @@ void Client::handle_dispatch(const std::string &type, const void *data)
                                      yyjson_get_bool(yyjson_obj_get(c, "mute"));
                         user.deafened = yyjson_get_bool(yyjson_obj_get(c, "self_deaf")) ||
                                         yyjson_get_bool(yyjson_obj_get(c, "deaf"));
+                        user.streaming = yyjson_get_bool(yyjson_obj_get(c, "self_stream"));
                         if (yyjson_val *who = yyjson_obj_get(yyjson_obj_get(c, "member"), "user"))
                         {
                             user.name = display_name(who);
@@ -3109,6 +3265,11 @@ void Client::handle_dispatch(const std::string &type, const void *data)
     {
         apply_member_list(d);
     }
+    else if (type == "STREAM_CREATE" || type == "STREAM_SERVER_UPDATE" || type == "STREAM_DELETE" ||
+             type == "STREAM_UPDATE")
+    {
+        watch_event(type, d);
+    }
     else if (type == "VOICE_STATE_UPDATE")
     {
         std::printf("[voice] event state guild=%s channel=%s user=%s\n", str(d, "guild_id"),
@@ -3117,42 +3278,34 @@ void Client::handle_dispatch(const std::string &type, const void *data)
     }
     else if (type == "VOICE_SERVER_UPDATE")
     {
-        std::printf("[voice] event server guild=%s endpoint=%s have_token=%d wanted=%s\n",
-                    str(d, "guild_id"), str(d, "endpoint"),
-                    yyjson_get_str(yyjson_obj_get(d, "token")) ? 1 : 0, voice_guild_.c_str());
-        if (voice_server_matches(voice_guild_, voice_channel_, str(d, "guild_id"),
-                                 str(d, "channel_id")))
+        if (!voice_server_matches(voice_guild_, voice_channel_, str(d, "guild_id"),
+                                  str(d, "channel_id")))
+            return;
+        if (yyjson_is_null(yyjson_obj_get(d, "endpoint")))
         {
-            const std::string token = str(d, "token");
-            const std::string endpoint = str(d, "endpoint");
-            if (voice_guild_.empty() && (endpoint.empty() || token.empty()))
+            // A null endpoint withdraws the assignment. Keep the desired room
+            // and gateway session, but never combine a replacement with old credentials.
+            if (!voice_armed_session_.empty())
             {
                 voice::Engine::instance().stop();
-                voice_armed_session_.clear();
-                voice_token_.clear();
-                voice_endpoint_.clear();
                 voice_wait_since_ = Clock::now();
                 voice_wait_retried_ = false;
-                return;
             }
-            const bool changed = (!token.empty() && token != voice_token_) ||
-                                 (!endpoint.empty() && endpoint != voice_endpoint_);
-            if (!token.empty())
-            {
-                voice_token_ = token;
-            }
-            if (!endpoint.empty())
-            {
-                voice_endpoint_ = endpoint;
-            }
-            if (changed)
-            {
-                voice_armed_session_.clear();
-            }
-            std::printf("[voice] server endpoint=%s token=%s\n", voice_endpoint_.c_str(),
-                        voice_token_.empty() ? "no" : "yes");
-            maybe_start_voice();
+            voice_armed_session_.clear();
+            voice_token_.clear();
+            voice_endpoint_.clear();
+            std::printf("[voice] server assignment withdrawn\n");
+            return;
         }
+        const std::string token = str(d, "token");
+        const std::string endpoint = str(d, "endpoint");
+        if (token.empty() || endpoint.empty())
+            return; // A missing field is not an explicit withdrawal.
+        if (token != voice_token_ || endpoint != voice_endpoint_)
+            voice_armed_session_.clear();
+        voice_token_ = token;
+        voice_endpoint_ = endpoint;
+        maybe_start_voice();
     }
 }
 

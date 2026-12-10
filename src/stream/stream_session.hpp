@@ -80,8 +80,8 @@ class Session
     void stop();
     Status status() const;
 
-    // The Home screen encodes black frames instead of the privacy code; the
-    // daemon feeds game detection here so those frames are not broadcast.
+    // Game-only publication waits for focus confirmation. Losing focus holds
+    // both media streams until a new decodable picture arrives.
     void set_game_running(bool running);
 
   private:

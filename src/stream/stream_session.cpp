@@ -12,14 +12,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,7 +56,44 @@ constexpr int kRetryCaptureMs = 1500;
 // tap refuses every time, and a 1.5 s loop would hammer the encoder and the
 // Resource Arbitrator next to frame generation. Back off, then reset on success.
 constexpr int kRetryCaptureMaxMs = 8000;
-constexpr int kPauseAfterMs = 500;
+constexpr int kRetryKeyframeMs = 2000;
+constexpr auto kGcmMode = "aead_aes256_gcm_rtpsize";
+constexpr auto kXChaChaMode = "aead_xchacha20_poly1305_rtpsize";
+
+std::optional<std::uint64_t> decimal(const std::string &text)
+{
+    std::uint64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end ? std::optional(value) : std::nullopt;
+}
+
+std::optional<std::uint64_t> unsigned_value(const json &value)
+{
+    if (value.is_number_unsigned())
+        return value.get<std::uint64_t>();
+    if (value.is_number_integer())
+    {
+        const auto n = value.get<std::int64_t>();
+        if (n >= 0)
+            return std::uint64_t(n);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> unsigned_field(const json &obj, const char *name)
+{
+    const auto it = obj.find(name);
+    return it == obj.end() ? std::nullopt : unsigned_value(*it);
+}
+
+std::optional<std::uint16_t> transition_id(const json &obj)
+{
+    const auto id = unsigned_field(obj, "transition_id");
+    if (!id || *id > std::numeric_limits<std::uint16_t>::max())
+        return std::nullopt;
+    return std::uint16_t(*id);
+}
 
 std::uint64_t steady_ms()
 {
@@ -108,15 +149,15 @@ bool seal_xchacha(std::uint8_t *out, std::size_t *out_len, const std::uint8_t *p
     return true;
 }
 
-void send_bin(net::WebSocket &ws, std::uint8_t op, const std::vector<std::uint8_t> &payload)
+bool send_bin(net::WebSocket &ws, std::uint8_t op, const std::vector<std::uint8_t> &payload)
 {
     if (payload.empty())
     {
-        return;
+        return false;
     }
     std::string frame(1, char(op));
     frame.append(reinterpret_cast<const char *>(payload.data()), payload.size());
-    ws.send_binary(frame);
+    return ws.send_binary(frame);
 }
 
 // The RTP socket, the SRTP keys and the DAVE encryptor, shared with the pumps.
@@ -132,6 +173,26 @@ struct Media
     std::uint32_t rtx_ssrc = 0;
     std::uint16_t video_seq = 0;
     std::uint16_t audio_seq = 0;
+    // The RTP session owns the timebase, not the capture handle. Reopening
+    // capture on the same SSRC must not reset either media clock.
+    const std::uint64_t origin_ms = steady_ms();
+    std::uint64_t video_ticks = 0;
+    std::uint64_t next_audio_tick = 0;
+
+    std::uint32_t video_time()
+    {
+        video_ticks = std::max(video_ticks + 1, (steady_ms() - origin_ms) * 90);
+        return std::uint32_t(video_ticks);
+    }
+
+    std::uint32_t audio_time(bool rebase)
+    {
+        if (rebase)
+            next_audio_tick = std::max(next_audio_tick, (steady_ms() - origin_ms) * 48);
+        const auto tick = std::uint32_t(next_audio_tick);
+        next_audio_tick += 960; // A capture packet is 20 ms of Opus at 48 kHz.
+        return tick;
+    }
 
     bool send(const std::uint8_t *header, std::size_t header_len, const std::uint8_t *payload,
               std::size_t payload_len, diag::Delivery &delivery)
@@ -142,7 +203,7 @@ struct Media
             ++delivery.seal_fail;
             return false;
         }
-        const auto sent = ::send(fd, packet.data(), packet.size(), 0);
+        const auto sent = ::send(fd, packet.data(), packet.size(), MSG_DONTWAIT);
         const int error = sent < 0 ? errno : 0;
         return delivery.udp_result(sent, packet.size(), header_len >= 2 && (header[1] & 0x80) != 0,
                                    error);
@@ -212,6 +273,53 @@ struct Session::Impl
     std::atomic<bool> pumps_stop{false};
     std::thread thread;
 
+    // Serialize a visibility change with packet emission, not with capture
+    // reads or DAVE. A blocked read must never keep the privacy gate open.
+    std::mutex publication;
+    std::uint64_t generation = 0;
+    bool require_game = true;
+    bool capture_private = false;
+    bool audio_allowed = false;
+
+    struct ReadPermit
+    {
+        std::uint64_t generation;
+        bool audio;
+    };
+
+    ReadPermit read_permit()
+    {
+        std::lock_guard hold(publication);
+        return {generation, audio_allowed};
+    }
+
+    // The caller of these helpers holds publication.
+    void invalidate()
+    {
+        ++generation;
+        audio_allowed = false;
+    }
+
+    bool current(ReadPermit permit) const
+    {
+        return permit.generation == generation && !stop.load() && !pumps_stop.load() &&
+               (!require_game || game_running.load());
+    }
+
+    void pause_visible_stream()
+    {
+        if (transition_phase(Phase::live, Phase::paused) ||
+            transition_phase(Phase::connecting, Phase::paused))
+            slog("[stream] holding media until capture is visible\n");
+    }
+
+    void wait_for_new_picture()
+    {
+        std::lock_guard hold(publication);
+        invalidate();
+        transition_phase(Phase::live, Phase::connecting);
+    }
+
     Phase phase() const
     {
         std::lock_guard<std::mutex> hold(mu);
@@ -225,81 +333,115 @@ struct Session::Impl
         status.error = error;
     }
 
-    void set_live()
+    bool transition_phase(Phase from, Phase to)
     {
         std::lock_guard<std::mutex> hold(mu);
-        status.phase = Phase::live;
+        if (status.phase != from)
+            return false;
+        status.phase = to;
         status.error.clear();
+        return true;
     }
 
     void run();
-    void video_pump(Media &media, stream_avcap_t *cap, std::uint64_t start_ms);
+    void video_pump(Media &media, stream_avcap_t *cap);
     void audio_pump(Media &media, stream_avcap_t *cap);
 };
 
-void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t start_ms)
+void Session::Impl::video_pump(Media &media, stream_avcap_t *cap)
 {
     std::vector<std::uint8_t> raw(kMaxEncodedFrameBytes);
-    std::uint64_t privacy_since = 0;
+    std::uint64_t video_generation = 0;
+    std::uint64_t next_feedback_ms = 0, next_keyframe_ms = 0;
+    bool awaiting_idr = true, sent_sps = false, sent_pps = false;
 
     while (!stop.load(std::memory_order_relaxed) && !pumps_stop.load(std::memory_order_relaxed))
     {
-        if (want_keyframe.exchange(false))
+        const auto permit = read_permit();
+        if (permit.generation != video_generation)
+        {
+            video_generation = permit.generation;
+            awaiting_idr = true;
+            sent_sps = sent_pps = false;
+            next_keyframe_ms = 0;
+        }
+        const auto now = steady_ms();
+        bool feedback = false;
+        if (now >= next_feedback_ms)
+        {
+            // The receiver can request a keyframe even when capture has no data.
+            next_feedback_ms = now + 20;
+            feedback = poll_rtcp(media.fd);
+            if (feedback)
+                media.meter.add(diag::Count::rtcp_requests);
+        }
+        if (want_keyframe.exchange(false) || feedback || (awaiting_idr && now >= next_keyframe_ms))
         {
             media.meter.add(diag::Count::keyframe_requests);
             stream_avcap_request_keyframe(cap);
+            next_keyframe_ms = now + kRetryKeyframeMs;
         }
 
         int is_keyframe = 0;
         std::uint64_t pts = 0;
-        int n = stream_avcap_read_video(cap, raw.data(), raw.size(), &is_keyframe, &pts);
+        const int n = stream_avcap_read_video(cap, raw.data(), raw.size(), &is_keyframe, &pts);
         if (n == STREAM_AVCAP_NOTHING)
         {
             media.meter.add(diag::Count::no_video_data);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        if (n > 0 && options.source == Source::game &&
-            !game_running.load(std::memory_order_relaxed))
-        {
-            // The app surface encodes black frames once the Home screen has
-            // focus; never broadcast those. Screen mode captures the composited
-            // screen deliberately, so it keeps the frames.
-            n = 0;
-        }
         if (n == 0)
         {
             media.meter.add(diag::Count::privacy_drops);
-            const std::uint64_t now = steady_ms();
-            if (privacy_since == 0)
             {
-                privacy_since = now;
-            }
-            if (now - privacy_since >= kPauseAfterMs && phase() == Phase::live)
-            {
-                set_phase(Phase::paused);
-                slog("[stream] Home/privacy screen, pausing\n");
+                std::lock_guard hold(publication);
+                // Even an explicitly selected screen share respects a provider's
+                // privacy signal. Repeated withheld reads don't create new epochs.
+                if (permit.generation == generation && !capture_private)
+                {
+                    capture_private = true;
+                    invalidate();
+                    pause_visible_stream();
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
             continue;
         }
-        if (n < 0)
+        if (n < 0 || size_t(n) > raw.size())
         {
+            {
+                std::lock_guard hold(publication);
+                invalidate();
+                pause_visible_stream();
+            }
             slog("[stream] capture ended (%#x)\n", n);
             video_dead.store(true);
             break;
         }
 
-        privacy_since = 0;
-        if (phase() == Phase::paused)
         {
-            set_live();
-            want_keyframe.store(true);
-            slog("[stream] game back, resuming\n");
+            std::lock_guard hold(publication);
+            if (!current(permit))
+            {
+                media.meter.add(diag::Count::privacy_drops);
+                continue;
+            }
+            capture_private = false;
+            if (transition_phase(Phase::paused, Phase::connecting))
+                want_keyframe.store(true);
         }
 
         const auto nal = diag::inspect_annex_b(raw.data(), size_t(n));
         media.meter.video_input(nal, is_keyframe != 0);
+        // Separately delivered parameter sets are useful, but a delta picture
+        // or an unconfigured IDR would make the viewer start midway through a GOP.
+        if (awaiting_idr)
+        {
+            const bool configured = (sent_sps || nal.sps) && (sent_pps || nal.pps);
+            if (nal.dependent || (nal.idr ? !configured : !nal.sps && !nal.pps))
+                continue;
+        }
         const auto encrypted = media.dave->encrypt(true, media.video_ssrc, raw.data(), size_t(n));
         if (encrypted.empty())
         {
@@ -307,7 +449,10 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
             continue;
         }
 
-        const std::uint32_t timestamp = std::uint32_t((steady_ms() - start_ms) * 90ULL);
+        std::lock_guard hold(publication);
+        if (!current(permit) || capture_private)
+            continue;
+        const auto timestamp = media.video_time();
         diag::Delivery delivery;
         packetize_h264(encrypted.data(), encrypted.size(), timestamp, media.video_ssrc,
                        &media.video_seq,
@@ -316,11 +461,18 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
                        { return media.send(header, header_len, payload, payload_len, delivery); });
         media.meter.output(true, delivery, nal);
 
-        if (poll_rtcp(media.fd))
+        if (delivery.marker && awaiting_idr)
         {
-            media.meter.add(diag::Count::rtcp_requests);
-            media.meter.add(diag::Count::keyframe_requests);
-            stream_avcap_request_keyframe(cap);
+            // Parameter sets can be part of the IDR or arrive before it. Only
+            // locally accepted RTP counts here; viewer playback is a separate check.
+            sent_sps |= nal.sps;
+            sent_pps |= nal.pps;
+            if (sent_sps && sent_pps && nal.idr && transition_phase(Phase::connecting, Phase::live))
+            {
+                awaiting_idr = false;
+                audio_allowed = true;
+                slog("[stream] submitted decoder startup picture\n");
+            }
         }
     }
 }
@@ -328,9 +480,11 @@ void Session::Impl::video_pump(Media &media, stream_avcap_t *cap, std::uint64_t 
 void Session::Impl::audio_pump(Media &media, stream_avcap_t *cap)
 {
     std::vector<std::uint8_t> opus(1280);
-    std::uint32_t timestamp = 0;
+    auto audio_generation = std::numeric_limits<std::uint64_t>::max();
+    bool rebase = true;
     while (!stop.load(std::memory_order_relaxed) && !pumps_stop.load(std::memory_order_relaxed))
     {
+        const auto permit = read_permit();
         if (!stream_avcap_ensure_audio(cap))
         {
             // No game audio yet (Home screen): try again in two seconds.
@@ -343,31 +497,42 @@ void Session::Impl::audio_pump(Media &media, stream_avcap_t *cap)
             continue;
         }
         const int n = stream_avcap_read_audio_opus(cap, opus.data(), opus.size());
-        if (n < 0)
+        if (n < 0 || size_t(n) > opus.size())
         {
             slog("[stream] audio capture ended (%d)\n", n);
             break;
         }
         if (n == 0)
         {
+            rebase = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
         media.meter.add(diag::Count::audio_inputs);
+        // Drain capture during the hold so queued audio cannot be sent as new
+        // media when the first decodable picture arrives.
+        if (!permit.audio)
+            continue;
         const auto encrypted = media.dave->encrypt(false, media.audio_ssrc, opus.data(), size_t(n));
-        if (!encrypted.empty())
+        if (encrypted.empty())
         {
-            diag::Delivery delivery;
-            packetize_opus(
-                encrypted.data(), encrypted.size(), timestamp, media.audio_ssrc, &media.audio_seq,
-                [&media, &delivery](const std::uint8_t *header, std::size_t header_len,
-                                    const std::uint8_t *payload, std::size_t payload_len)
-                { return media.send(header, header_len, payload, payload_len, delivery); });
-            media.meter.output(false, delivery);
-        }
-        else
             media.meter.add(diag::Count::audio_transform_empty);
-        timestamp += 960; // 20 ms at 48 kHz
+            rebase = true;
+            continue;
+        }
+        std::lock_guard hold(publication);
+        if (!current(permit) || !audio_allowed)
+            continue;
+        const auto timestamp = media.audio_time(rebase || audio_generation != permit.generation);
+        audio_generation = permit.generation;
+        rebase = false;
+        diag::Delivery delivery;
+        packetize_opus(encrypted.data(), encrypted.size(), timestamp, media.audio_ssrc,
+                       &media.audio_seq,
+                       [&media, &delivery](const std::uint8_t *header, std::size_t header_len,
+                                           const std::uint8_t *payload, std::size_t payload_len)
+                       { return media.send(header, header_len, payload, payload_len, delivery); });
+        media.meter.output(false, delivery);
     }
 }
 
@@ -419,27 +584,21 @@ void Session::Impl::run()
     Media media;
     media.dave = &dave;
 
-    std::uint64_t group_id = 0;
-    if (!t.channel_id.empty())
-    {
-        group_id = std::strtoull(t.channel_id.c_str(), nullptr, 10);
-    }
-    else if (!t.server_id.empty())
-    {
-        group_id = std::strtoull(t.server_id.c_str(), nullptr, 10) - 1ULL;
-    }
+    const auto rtc_server = decimal(t.server_id).value_or(0);
+    const std::uint64_t group_id = t.channel_id.empty() ? (rtc_server ? rtc_server - 1 : 0)
+                                                        : decimal(t.channel_id).value_or(0);
 
-    ws.send_text(json{
-        {"op", 0},
-        {"d",
-         {{"server_id", t.server_id},
-          {"user_id", t.user_id},
-          {"session_id", t.session_id},
-          {"token", t.token},
-          {"video", true},
-          {"streams", json::array({{{"type", "video"}, {"rid", "100"}, {"quality", 100}}})},
-          {"max_dave_protocol_version",
-           1}}}}.dump());
+    ws.send_text(
+        json{{"op", 0},
+             {"d",
+              {{"server_id", t.server_id},
+               {"user_id", t.user_id},
+               {"session_id", t.session_id},
+               {"token", t.token},
+               {"video", true},
+               {"streams", json::array({{{"type", "video"}, {"rid", "100"}, {"quality", 100}}})},
+               {"max_dave_protocol_version", StreamDave::max_version()}}}}
+            .dump());
 
     stream_avcap_cfg_t cfg{};
     cfg.width = o.width;
@@ -453,7 +612,6 @@ void Session::Impl::run()
     std::thread video;
     std::thread audio;
     bool pumps = false;
-    std::uint64_t start_ms = steady_ms();
     std::uint64_t next_capture_ms = 0;
     std::uint64_t retry_ms = kRetryCaptureMs;
     std::uint64_t heartbeat_ms = kHeartsMs;
@@ -462,6 +620,39 @@ void Session::Impl::run()
     std::uint64_t stat_at = steady_ms();
     diag::Totals prev{};
     std::int64_t seq_ack = -1;
+    const char *selected_mode = nullptr;
+    bool described = false;
+
+    auto handle_dave = [&](StreamDave::Transition transition)
+    {
+        using Change = StreamDave::Change;
+        auto id_message = [&](int op) {
+            return ws.send_text(json{{"op", op}, {"d", {{"transition_id", transition.id}}}}.dump());
+        };
+        switch (transition.change)
+        {
+        case Change::ready:
+            if (!id_message(23))
+                break;
+            return true;
+        case Change::active:
+            want_keyframe.store(true);
+            return true;
+        case Change::invalid:
+        case Change::waiting:
+            wait_for_new_picture();
+            if (transition.change == Change::waiting)
+                return true;
+            mark(diag::Stage::dave_invalid);
+            if (!id_message(31) || !send_bin(ws, 26, dave.recover()))
+                break;
+            return true;
+        case Change::ignored:
+            return true;
+        }
+        set_phase(Phase::failed, "Could not finish DAVE stream negotiation");
+        return false;
+    };
 
     auto stop_pumps = [&]
     {
@@ -469,7 +660,11 @@ void Session::Impl::run()
         {
             return;
         }
-        pumps_stop.store(true);
+        {
+            std::lock_guard hold(publication);
+            pumps_stop.store(true);
+            invalidate();
+        }
         video.join();
         audio.join();
         pumps_stop.store(false);
@@ -490,15 +685,19 @@ void Session::Impl::run()
         video_dead.store(false);
         mark(diag::Stage::capture_open, game_running.load() ? 1 : 0);
         pumps_stop.store(false);
-        start_ms = steady_ms();
-        video = std::thread([this, &media, cap, start_ms] { video_pump(media, cap, start_ms); });
+        {
+            std::lock_guard hold(publication);
+            capture_private = false;
+            invalidate();
+            set_phase(require_game && !game_running.load() ? Phase::paused : Phase::connecting);
+        }
+        video = std::thread([this, &media, cap] { video_pump(media, cap); });
         audio = std::thread([this, &media, cap] { audio_pump(media, cap); });
         pumps = true;
         next_capture_ms = 0;
         retry_ms = kRetryCaptureMs;
-        set_live();
-        slog("[stream] live at %ux%u@%u, %u bps (%s)\n", o.width, o.height, o.fps, o.bitrate,
-             o.source == Source::screen ? "whole screen" : "game");
+        slog("[stream] capture open at %ux%u@%u, %u bps (%s)\n", o.width, o.height, o.fps,
+             o.bitrate, o.source == Source::screen ? "whole screen" : "game");
     };
 
     while (!stop.load(std::memory_order_relaxed))
@@ -595,36 +794,18 @@ void Session::Impl::run()
             else if (op == 27)
             {
                 const auto commit = dave.proposals(payload, len);
-                if (!commit.empty())
+                if (!commit.empty() && !send_bin(ws, 28, commit))
                 {
-                    send_bin(ws, 28, commit);
+                    set_phase(Phase::failed, "Could not send the DAVE stream commit");
+                    break;
                 }
             }
             else if (op == 29 || op == 30)
             {
                 const auto transition =
                     op == 29 ? dave.on_commit(payload, len) : dave.on_welcome(payload, len);
-                if (transition.invalid)
-                {
-                    mark(diag::Stage::dave_invalid);
-                    ws.send_text(
-                        json{{"op", 31}, {"d", {{"transition_id", transition.id}}}}.dump());
-                    const auto key_package =
-                        dave.init(1, group_id, t.user_id, media.video_ssrc, media.audio_ssrc);
-                    if (!key_package.empty())
-                    {
-                        send_bin(ws, 26, key_package);
-                    }
-                }
-                else if (transition.ready)
-                {
-                    ws.send_text(
-                        json{{"op", 23}, {"d", {{"transition_id", transition.id}}}}.dump());
-                }
-                else if (transition.id == 0)
-                {
-                    want_keyframe.store(true);
-                }
+                if (!handle_dave(transition))
+                    break;
             }
             continue;
         }
@@ -638,8 +819,10 @@ void Session::Impl::run()
         {
             seq_ack = message["seq"].get<std::int64_t>();
         }
-        const int op = message.value("op", -1);
+        const auto op = unsigned_field(message, "op");
         const json &d = message.contains("d") ? message["d"] : json::object();
+        if (!d.is_object())
+            continue;
 
         if (op == 8) // HELLO
         {
@@ -651,6 +834,21 @@ void Session::Impl::run()
         }
         else if (op == 2) // READY
         {
+            if (selected_mode)
+                continue; // SELECT_PROTOCOL is sent only once for this connection.
+            const auto modes = d.find("modes");
+            const auto offers = [modes, &d](const char *mode)
+            {
+                return modes != d.end() && modes->is_array() &&
+                       std::find(modes->begin(), modes->end(), mode) != modes->end();
+            };
+            const bool aes = offers(kGcmMode) && crypto_aead_aes256gcm_is_available() != 0;
+            if (!aes && !offers(kXChaChaMode))
+            {
+                set_phase(Phase::failed, "No supported stream transport cipher offered");
+                mark(diag::Stage::transport_mode, 0);
+                break;
+            }
             const std::string ip = d.value("ip", std::string());
             const int sfu_port = d.value("port", 0);
             media.audio_ssrc = d.value("ssrc", 0u);
@@ -706,7 +904,7 @@ void Session::Impl::run()
             }
 
             mark(diag::Stage::udp_ready);
-            const bool aes = crypto_aead_aes256gcm_is_available() != 0;
+            selected_mode = aes ? kGcmMode : kXChaChaMode;
             media.sealer.set_cipher(aes ? seal_gcm : seal_xchacha);
             json codecs = json::array();
             codecs.push_back({{"name", "opus"},
@@ -720,51 +918,79 @@ void Session::Impl::run()
                               {"rtx_payload_type", 104},
                               {"encode", true},
                               {"decode", true}});
-            ws.send_text(json{
-                {"op", 1},
-                {"d",
-                 {{"protocol", "udp"},
-                  {"data",
-                   {{"address", address},
-                    {"port", external_port},
-                    {"mode", aes ? "aead_aes256_gcm_rtpsize" : "aead_xchacha20_poly1305_rtpsize"}}},
-                  {"codecs",
-                   codecs}}}}.dump());
+            if (!ws.send_text(json{
+                    {"op", 1},
+                    {"d",
+                     {{"protocol", "udp"},
+                      {"data",
+                       {{"address", address}, {"port", external_port}, {"mode", selected_mode}}},
+                      {"codecs",
+                       codecs}}}}.dump()))
+            {
+                set_phase(Phase::failed, "Could not select the stream transport");
+                break;
+            }
         }
         else if (op == 4) // SESSION_DESCRIPTION
         {
-            const int version = d.value("dave_protocol_version", 0);
+            if (described)
+                continue; // Do not reset nonce counters or start a second pair of pumps.
+            const auto negotiated = unsigned_field(d, "dave_protocol_version");
+            if (!negotiated || *negotiated > std::uint64_t(StreamDave::max_version()))
+            {
+                set_phase(Phase::failed, "Missing or unsupported DAVE stream version");
+                break;
+            }
+            const int version = int(*negotiated);
             mark(diag::Stage::description, version);
             const auto codec = d.find("video_codec");
-            mark(diag::Stage::video_codec, codec == d.end() || !codec->is_string()  ? 0
-                                           : (*codec == "H264" || *codec == "h264") ? 1
-                                                                                    : 2);
-            const auto mode = d.value("mode", std::string());
-            mark(diag::Stage::transport_mode, mode == "aead_aes256_gcm_rtpsize"           ? 1
-                                              : mode == "aead_xchacha20_poly1305_rtpsize" ? 2
-                                                                                          : 0);
-            if (d.contains("secret_key") && d["secret_key"].is_array() &&
-                d["secret_key"].size() == 32)
+            const int video_codec = codec == d.end() || !codec->is_string()  ? 0
+                                    : (*codec == "H264" || *codec == "h264") ? 1
+                                                                             : 2;
+            mark(diag::Stage::video_codec, video_codec);
+            const auto mode = d.find("mode");
+            const bool confirmed = selected_mode && mode != d.end() && *mode == selected_mode;
+            mark(diag::Stage::transport_mode, !confirmed ? 0 : *mode == kGcmMode ? 1 : 2);
+
+            std::array<std::uint8_t, 32> key{};
+            const auto secret = d.find("secret_key");
+            bool valid_key =
+                secret != d.end() && secret->is_array() && secret->size() == key.size();
+            if (valid_key)
             {
-                std::uint8_t key[32];
-                for (int i = 0; i < 32; ++i)
+                for (std::size_t i = 0; i < key.size(); ++i)
                 {
-                    key[i] = std::uint8_t(d["secret_key"][i].get<int>());
+                    const auto byte = unsigned_value((*secret)[i]);
+                    if (!byte || *byte > 255)
+                    {
+                        valid_key = false;
+                        break;
+                    }
+                    key[i] = std::uint8_t(*byte);
                 }
-                media.sealer.set_key(key);
-                mark(diag::Stage::transport_key, 1);
             }
-            else
+            if (!confirmed || !valid_key)
+            {
                 mark(diag::Stage::transport_key, 0);
-            media.sealer.set_cipher(
-                d.value("mode", std::string()) == "aead_xchacha20_poly1305_rtpsize" ? seal_xchacha
-                                                                                    : seal_gcm);
+                set_phase(Phase::failed, "Discord did not confirm a usable stream transport");
+                break;
+            }
+            media.sealer.set_key(key.data());
+            mark(diag::Stage::transport_key, 1);
+            if (video_codec == 2)
+            {
+                set_phase(Phase::failed, "Discord selected a stream codec other than H.264");
+                break;
+            }
+            described = true;
 
             const auto key_package =
                 dave.init(version, group_id, t.user_id, media.video_ssrc, media.audio_ssrc);
-            if (!key_package.empty())
+            if (version > 0 && !send_bin(ws, 26, key_package))
             {
-                send_bin(ws, 26, key_package);
+                mark(diag::Stage::dave_invalid);
+                set_phase(Phase::failed, "Could not initialize DAVE stream keys");
+                break;
             }
             ws.send_text(
                 json{{"op", 5}, {"d", {{"speaking", 2}, {"delay", 0}, {"ssrc", media.audio_ssrc}}}}
@@ -805,26 +1031,36 @@ void Session::Impl::run()
         {
             dave.remove_user(d.value("user_id", std::string()));
         }
-        else if (op == 21) // DAVE_PREPARE_TRANSITION
+        else if (op == 21 && described) // DAVE_PREPARE_TRANSITION
         {
-            const auto id = std::uint16_t(d.value("transition_id", 0));
-            if (dave.prepare_transition(id, d.value("protocol_version", 0)))
-            {
-                ws.send_text(json{{"op", 23}, {"d", {{"transition_id", id}}}}.dump());
-            }
+            const auto id = transition_id(d);
+            const auto version = unsigned_field(d, "protocol_version");
+            if (id && version && *version <= std::uint64_t(StreamDave::max_version()) &&
+                !handle_dave(dave.prepare_transition(*id, int(*version))))
+                break;
         }
-        else if (op == 22) // DAVE_EXECUTE_TRANSITION
+        else if (op == 22 && described) // DAVE_EXECUTE_TRANSITION
         {
-            dave.execute_transition(std::uint16_t(d.value("transition_id", 0)));
-            want_keyframe.store(true);
+            if (const auto id = transition_id(d); id && !handle_dave(dave.execute_transition(*id)))
+                break;
         }
-        else if (op == 24) // DAVE_PREPARE_EPOCH
+        else if (op == 24 && described) // DAVE_PREPARE_EPOCH
         {
-            const auto key_package =
-                dave.prepare_epoch(d.value("epoch", 0), d.value("protocol_version", 0));
-            if (!key_package.empty())
+            const auto version = unsigned_field(d, "protocol_version");
+            const auto field = d.find("epoch");
+            if (!version || *version == 0 || *version > std::uint64_t(StreamDave::max_version()) ||
+                field == d.end())
+                continue;
+            const auto epoch = field->is_string() ? decimal(field->get_ref<const std::string &>())
+                                                  : unsigned_value(*field);
+            if (epoch && *epoch > 0)
             {
-                send_bin(ws, 26, key_package);
+                const auto key_package = dave.prepare_epoch(*epoch, int(*version));
+                if (*epoch == 1 && !send_bin(ws, 26, key_package))
+                {
+                    set_phase(Phase::failed, "Could not send the new DAVE stream key package");
+                    break;
+                }
             }
         }
     }
@@ -874,7 +1110,13 @@ bool Session::start(const Target &target, const Options &options, std::uint64_t 
     impl_->stop.store(false);
     impl_->video_dead.store(false);
     impl_->want_keyframe.store(false);
-    impl_->game_running.store(true);
+    {
+        std::lock_guard hold(impl_->publication);
+        impl_->require_game = options.source == Source::game;
+        impl_->game_running.store(false);
+        impl_->capture_private = false;
+        impl_->invalidate();
+    }
     {
         std::lock_guard<std::mutex> hold(impl_->mu);
         impl_->status = Status{};
@@ -912,7 +1154,13 @@ Status Session::status() const
 
 void Session::set_game_running(bool running)
 {
-    impl_->game_running.store(running);
+    std::lock_guard hold(impl_->publication);
+    if (impl_->game_running.exchange(running) != running && impl_->require_game)
+    {
+        impl_->invalidate();
+        if (!running)
+            impl_->pause_visible_stream();
+    }
 }
 
 } // namespace dc::stream

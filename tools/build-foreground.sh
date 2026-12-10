@@ -86,7 +86,9 @@ bash "$root/tools/validate-assets.sh" "$root/sce_sys"
 sdk_root="$root/.deps/native/ps5-payload-sdk"
 
 build="$root/build"
-dist="$root/dist"
+# SDK verification builds can stage away from an existing tester release.
+dist="${PSCORD_DIST_DIR:-$root/dist}"
+[[ $dist == /* && $dist != / ]] || { echo "PSCORD_DIST_DIR must be an absolute output directory" >&2; exit 2; }
 native="$root/tooling/native"
 tool="$build/host/ps5-native-tool"
 mkdir -p "$build/host" "$build/obj" "$dist"

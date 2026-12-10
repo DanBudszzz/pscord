@@ -93,6 +93,7 @@ enum class Count : unsigned
 struct NalInfo
 {
     bool annex_b = false, sps = false, pps = false, idr = false;
+    bool dependent = false; // A coded picture that cannot start a decoder after a gap.
 };
 NalInfo inspect_annex_b(const std::uint8_t *frame, std::size_t size);
 

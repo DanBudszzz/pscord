@@ -25,6 +25,7 @@ src/gamebase/gamebase_api.cpp
 src/gamebase/hbc_patch.c
 src/demo/catalog.cpp
 src/stream/rtp_packetizer.cpp
+src/stream/rtp_video_receiver.cpp
 src/stream/stream_diagnostics.cpp
 src/third_party/yyjson/yyjson.c
 src/stream/srtp_frame.cpp

@@ -34,6 +34,8 @@ The original media adapter allocated the library's generic ciphertext estimate. 
 
 Each keyframe exceeded the old estimate. The received encrypted bytes matched the pre-RTP bytes; a fresh libdave decryptor with the correct test ratchet succeeded and the wrong key failed. FFmpeg compared raw picture hashes, not encoded file sizes. The two pictures are distinct. The real-sample replay passed with AddressSanitizer and UndefinedBehaviorSanitizer; the synthetic cases exercised FU-A fragmentation as well. The media adapter and media session compiled against the PS5 SDK. Signaling, live MLS group membership, the running PSCord capture adapter, and 30 seconds of viewer playback on 13.60 were **not** tested by this replay. The archives and decoded pictures are not distributed with the build.
 
+The [current DAVE replay](STREAM_DIAGNOSTICS.md#dave-sender-checks) also exercises the production sender's group handshake with a separate local MLS viewer. On the previous source it failed because a negotiated DAVE v1 sender produced media before it had a key. The repaired sender withheld media until execution and reproduced both 1080p hashes above. The fixture also checked Opus across a viewer-join rekey and after recovery from an invalid transition. This confirms local protocol and media handling, not interoperability with Discord's live gateway.
+
 ## Passing the actual request
 
 ```text

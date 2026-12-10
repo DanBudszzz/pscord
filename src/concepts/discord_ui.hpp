@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "concepts/watch_texture.hpp"
 #include "dc/markdown.hpp"
 #include "gfx/draw_list.hpp"
 #include "ui/fonts.hpp"
@@ -85,6 +86,29 @@ class Images
     mutable std::unordered_map<std::string, Entry> entries_;
     mutable std::uint64_t tick_ = 0;
     std::size_t bytes_ = 0;
+};
+
+class WatchTexture
+{
+  public:
+    WatchTexture() = default;
+    WatchTexture(const WatchTexture &) = delete;
+    WatchTexture &operator=(const WatchTexture &) = delete;
+    ~WatchTexture();
+    void sync(const dc::stream::WatchSnapshot &watch);
+    void clear();
+    std::uint32_t texture() const
+    {
+        return texture_;
+    }
+    gfx::Rect fit(gfx::Rect area) const
+    {
+        return plan_.fit(area);
+    }
+
+  private:
+    WatchTexturePlan plan_;
+    std::uint32_t texture_ = 0;
 };
 
 // Extra style bit for "(edited)" after an edited message.

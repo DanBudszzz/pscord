@@ -267,6 +267,20 @@ TEST_F(ForegroundRelease, VersionFirstThenNumericIterationAcrossUnorderedPages)
     EXPECT_EQ(run_check().release_page, std::string(kPages) + best);
 }
 
+TEST_F(ForegroundRelease, DiscoversThe036PreviewFromThePreviousForegroundBuild)
+{
+    const std::string next = "01.000.036-foreground.1";
+    reply(framed("[" + release(next) + "]"));
+    reply(framed("[]"));
+    ReleaseCheckFixture check;
+    check.configure("01.000.035",
+                    replace(manifest("01.000.035-foreground.1"), kVersion, "01.000.035"));
+    ASSERT_TRUE(check.request());
+    const auto state = finished(check);
+    ASSERT_EQ(state.phase, CheckPhase::newer) << state.message;
+    EXPECT_EQ(state.release_page, std::string(kPages) + next);
+}
+
 TEST_F(ForegroundRelease, CompleteSameOrOlderFeedIsCurrentWithoutAQRDestination)
 {
     for (const auto *tag : {kInstalled, "01.000.034-foreground.8", "01.000.033-foreground.999"})

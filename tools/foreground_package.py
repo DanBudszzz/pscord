@@ -52,6 +52,12 @@ SPECIFIC = (
     "dc/net/utc_clock.cpp",
     "dc/net/websocket.cpp",
     "dc/util/base64.cpp",
+    "stream/rtp_video_receiver.cpp",
+    "stream/video_receiver.cpp",
+    "stream/stream_diagnostics.cpp",
+    "stream/stream_dave.cpp",
+    "stream/watch_session.cpp",
+    "stream/watch_transport.cpp",
 )
 SCE_ASSETS = ("icon0.png", "pic0.dds", "pic1.dds", "snd0.at9")
 ROOT_BINARIES = {"eboot.bin", "sce_module/libc.prx"}
@@ -64,6 +70,7 @@ FOREGROUND_FEATURES = {
     "app-activity",
     "release-checks",
     "paired-voice-controls",
+    "stream-viewing",
 }
 EXECUTABLE_HEADERS = (b"\x7fELF", bytes.fromhex("4f153d1d"), bytes.fromhex("5415f5ee"))
 LEGACY_MARKERS = (

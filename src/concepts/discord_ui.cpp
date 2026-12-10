@@ -128,6 +128,46 @@ void Images::evict()
     }
 }
 
+WatchTexture::~WatchTexture()
+{
+    clear();
+}
+
+void WatchTexture::clear()
+{
+    if (texture_)
+        glDeleteTextures(1, &texture_);
+    texture_ = 0;
+    plan_ = {};
+}
+
+void WatchTexture::sync(const dc::stream::WatchSnapshot &watch)
+{
+    using Action = WatchTexturePlan::Action;
+    const auto action = plan_.sync(watch);
+    if (action == Action::none)
+        return;
+    if (action == Action::clear)
+    {
+        clear();
+        return;
+    }
+    const auto &frame = *watch.frame;
+    if (action == Action::allocate || !texture_)
+    {
+        if (texture_)
+            glDeleteTextures(1, &texture_);
+        texture_ = upload(frame.width, frame.height, frame.rgba.data());
+    }
+    else
+    {
+        glBindTexture(GL_TEXTURE_2D, texture_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_RGBA,
+                        GL_UNSIGNED_BYTE, frame.rgba.data());
+    }
+}
+
 // ---- rich text --------------------------------------------------------------
 
 namespace

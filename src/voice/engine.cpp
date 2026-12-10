@@ -57,6 +57,7 @@ constexpr size_t kMaxQueued =
 constexpr size_t kTargetBuffered = 1920; // frames kept ahead of the mixer (40 ms)
 constexpr float kVoiceLevel = 0.012f;    // RMS above which the microphone counts as speech
 constexpr int kHangFrames = 15;          // keep sending 300 ms after speech stops
+constexpr auto kTransportWait = std::chrono::seconds(20);
 
 uint16_t be16(const uint8_t *p)
 {
@@ -197,6 +198,7 @@ class Connection
                      {"session_id", info_.session_id},
                      {"token", info_.token},
                      {"max_dave_protocol_version", dave::MaxSupportedProtocolVersion()}}}});
+        const auto transport_deadline = Clock::now() + kTransportWait;
         while (!owner_.stop.load())
         {
             std::string message;
@@ -217,6 +219,15 @@ class Connection
                     on_text(message);
                 }
             }
+            if (transport_failed_)
+                break;
+            // A live WebSocket is not a working media transport. Unlike the DAVE
+            // group in an empty room, UDP setup should not have to wait for a peer.
+            if (!have_key_ && Clock::now() >= transport_deadline)
+            {
+                fail_transport(i18n::T("Voice audio setup timed out. Leave and rejoin to retry."));
+                break;
+            }
             heartbeat();
             pump_udp();
             send_mic();
@@ -230,6 +241,12 @@ class Connection
 
   private:
     // ---- voice gateway ------------------------------------------------------
+
+    void fail_transport(const std::string &reason)
+    {
+        transport_failed_ = true;
+        owner_.set(Phase::failed, reason);
+    }
 
     void send_json(const json &message)
     {
@@ -484,10 +501,6 @@ class Connection
             transitions_[transition] = version;
         }
         latest_version_ = version;
-        owner_.set(Phase::connected,
-                   version > 0 ? i18n::T("Voice connected, end-to-end encrypted")
-                               : i18n::T("Voice connected"),
-                   version > 0);
     }
 
     void execute_transition(uint16_t transition)
@@ -508,15 +521,31 @@ class Connection
 
     void setup_own_ratchet(int version)
     {
-        if (version == 0 || !mls_)
+        if (!have_key_)
+            return;
+        if (version == 0)
         {
             encryptor_->SetPassthroughMode(true);
         }
         else
         {
-            encryptor_->SetKeyRatchet(mls_->GetKeyRatchet(info_.user_id));
+            auto ratchet = mls_ ? mls_->GetKeyRatchet(info_.user_id) : nullptr;
+            if (!ratchet)
+                return;
+            encryptor_->SetKeyRatchet(std::move(ratchet));
             encryptor_->SetPassthroughMode(false);
         }
+        // A prepared transition is not yet active. Open the mic only when the
+        // negotiated media format is usable, and keep listen-only calls working.
+        if (!media_ready_)
+        {
+            media_ready_ = true;
+            open_mic();
+        }
+        owner_.set(Phase::connected,
+                   version > 0 ? i18n::T("Voice connected, end-to-end encrypted")
+                               : i18n::T("Voice connected"),
+                   version > 0);
     }
 
     void ready_for(uint16_t transition)
@@ -531,6 +560,8 @@ class Connection
 
     void on_ready(const json &d)
     {
+        if (udp_ >= 0)
+            return; // Selecting a UDP protocol twice invalidates the voice session.
         ssrc_ = d.value("ssrc", 0u);
         encryptor_->AssignSsrcToCodec(ssrc_, dave::Codec::Opus);
         const std::string ip = d.value("ip", std::string());
@@ -540,7 +571,7 @@ class Connection
         udp_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (udp_ < 0)
         {
-            owner_.set(Phase::failed, i18n::T("Could not open a UDP socket for voice"));
+            fail_transport(i18n::T("Could not open a UDP socket for voice"));
             return;
         }
         server_.sin_family = AF_INET;
@@ -548,7 +579,7 @@ class Connection
         if (inet_pton(AF_INET, ip.c_str(), &server_.sin_addr) != 1 &&
             !dc::net::resolve(ip, server_.sin_addr))
         {
-            owner_.set(Phase::failed, i18n::T("Could not resolve the voice server"));
+            fail_transport(i18n::T("Could not resolve the voice server"));
             return;
         }
         timeval tv{1, 0};
@@ -575,7 +606,7 @@ class Connection
         }
         if (address.empty())
         {
-            owner_.set(Phase::failed, i18n::T("Could not reach the voice server over UDP"));
+            fail_transport(i18n::T("Could not reach the voice server over UDP"));
             return;
         }
         aes_ = std::find(modes.begin(), modes.end(), "aead_aes256_gcm_rtpsize") != modes.end() &&
@@ -593,20 +624,26 @@ class Connection
 
     void on_session(const json &d)
     {
+        if (have_key_)
+            return;
+        const std::string mode = d.value("mode", std::string());
+        if (udp_ < 0 ||
+            mode != (aes_ ? "aead_aes256_gcm_rtpsize" : "aead_xchacha20_poly1305_rtpsize"))
+        {
+            fail_transport(i18n::T("Discord did not confirm the voice transport"));
+            return;
+        }
         const std::vector<uint8_t> key = d.value("secret_key", std::vector<uint8_t>());
         if (key.size() != key_.size())
         {
-            owner_.set(Phase::failed, i18n::T("Did not receive the voice encryption key"));
+            fail_transport(i18n::T("Did not receive the voice encryption key"));
             return;
         }
         std::copy(key.begin(), key.end(), key_.begin());
-        aes_ = d.value("mode", std::string()) == "aead_aes256_gcm_rtpsize";
         have_key_ = true;
         const int version = d.value("dave_protocol_version", 0);
-        owner_.set(Phase::connected, version > 0
-                                         ? i18n::T("Voice connected, waiting for encryption keys")
-                                         : i18n::T("Voice connected"));
-        dave_init(version);
+        if (version > 0)
+            owner_.set(Phase::connecting, i18n::T("Waiting for call encryption…"));
         // Sending once opens the media path through NAT and the SFU.
         send_json({{"op", 5}, {"d", {{"speaking", 1}, {"delay", 0}, {"ssrc", ssrc_}}}});
         for (int i = 0; i < 5; ++i)
@@ -614,7 +651,11 @@ class Connection
             send_opus(dave::kOpusSilencePacket.data(), dave::kOpusSilencePacket.size());
         }
         send_json({{"op", 5}, {"d", {{"speaking", 0}, {"delay", 0}, {"ssrc", ssrc_}}}});
+        dave_init(version);
+    }
 
+    void open_mic()
+    {
         std::string error;
         if (mic_.open(error))
         {
@@ -1015,6 +1056,8 @@ class Connection
     Mic mic_;
     OpusEncoder *encoder_ = nullptr;
     std::unique_ptr<dave::IEncryptor> encryptor_ = dave::CreateEncryptor();
+    bool media_ready_ = false;
+    bool transport_failed_ = false;
     bool speaking_ = false;
     int hang_ = 0;
     std::vector<uint8_t> sealed_;
@@ -1044,6 +1087,8 @@ void *run_connection(void *arg)
     {
         impl->set(Phase::failed, i18n::T("Voice error: ") + std::string(error.what()));
     }
+    impl->set_mic(false, {});
+    impl->set_speaking({});
     return nullptr;
 }
 

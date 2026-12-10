@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <chrono>
@@ -20,6 +21,8 @@
 #include "dc/direct_call.hpp"
 #include "dc/foreground_activity.hpp"
 #include "dc/net/http_server.hpp"
+#include "dc/stream_route.hpp"
+#include "stream/watch_session.hpp"
 
 namespace dc
 {
@@ -32,6 +35,7 @@ struct VoiceUser
     std::string avatar_url;
     bool muted = false;
     bool deafened = false;
+    bool streaming = false;
 };
 
 // A post in a forum or media channel. Its id is also the channel its replies
@@ -289,6 +293,9 @@ class Client
     void call_dm(const std::string &channel_id);
     void respond_to_call(const std::string &channel_id, const std::string &message_id, bool answer);
     void leave_voice();
+    void watch_stream(const std::string &publisher);
+    void stop_watching();
+    stream::WatchSnapshot watched_stream() const;
     void set_voice_muted(bool muted);
     void set_foreground_activity(bool enabled)
     {
@@ -336,7 +343,7 @@ class Client
     void load_messages(const std::string &channel_id, const std::string &forum_id = {});
     void load_posts(const std::string &forum_id);
     void handle_dispatch(const std::string &type, const void *data);
-    void gateway_send(const std::string &text);
+    bool gateway_send(const std::string &text);
     void request_members(const std::string &guild_id, const std::vector<std::string> &user_ids);
     void subscribe_member_list(const std::string &guild_id, const std::string &channel_id);
     void apply_member_list(const void *data);
@@ -351,6 +358,11 @@ class Client
     void call_event(const std::string &type, const void *data);
     void call_error(const std::string &channel, const std::string &reason);
     void voice_watchdog();
+    void watch_event(const std::string &type, const void *data);
+    void watch_watchdog();
+    void maybe_start_watch();
+    void end_watch(bool tell_gateway, stream::WatchPhase phase = stream::WatchPhase::idle,
+                   const std::string &detail = {});
     void remote_watchdog();
     void check_invite();
     void offer_invite(bool skip_if_member);
@@ -400,6 +412,12 @@ class Client
     std::string voice_armed_session_;
     std::chrono::steady_clock::time_point voice_wait_since_{}; // op 4 sent, engine not armed yet
     bool voice_wait_retried_ = false;
+    // Viewer routing lives on the main gateway, not on the call's media worker.
+    presence::StreamRoute watch_route_;
+    std::string watch_publisher_, watch_channel_, watch_voice_session_;
+    std::optional<stream::WatchTarget> watch_target_;
+    std::chrono::steady_clock::time_point watch_deadline_{};
+    bool watch_paused_ = false;
     std::string dm_ring_peer_; // consumed once, when Discord acknowledges the new call
     std::chrono::steady_clock::time_point dm_answer_by_{};
     bool voice_muted_ = false;
