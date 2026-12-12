@@ -8,6 +8,7 @@
 #include "voice/mic.hpp"
 
 #include "audio/stream_ring.hpp"
+#include "dc/voice_protocol.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -442,10 +443,12 @@ void start_presence_link()
 bool join(const JoinInfo &info, bool muted, std::string *error)
 {
     char cmd[2048];
+    const std::string guild = dc::bg_encode_guild(info.guild_id);
     const int n =
-        std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c", info.endpoint.c_str(),
+        std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c %s", info.endpoint.c_str(),
                       info.token.c_str(), info.session_id.c_str(), info.server_id.c_str(),
-                      info.channel_id.c_str(), info.user_id.c_str(), muted ? '1' : '0');
+                      info.channel_id.c_str(), info.user_id.c_str(), muted ? '1' : '0',
+                      guild.c_str());
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(cmd))
     {
         *error = "JOIN command too long";
@@ -683,6 +686,8 @@ namespace
 
 std::atomic<bool> mic_wanted{false};
 std::atomic<bool> mic_thread_started{false};
+std::atomic<unsigned> mic_generation{0};
+std::atomic<int> mic_active_fd{-1};
 
 // One connection per attach; the daemon keeps it open and reads PCM until the
 // socket closes. "MICIN <rate>" is answered with OK when the daemon accepts.
@@ -727,12 +732,13 @@ void mic_relay_loop()
         {
             ::usleep(200 * 1000);
         }
+        const unsigned gen = mic_generation.load();
         voice::Mic mic;
         std::string error;
         int attempts = 0;
         // The in-app engine releases the microphone a moment after the daemon
         // takes the call; retry briefly instead of giving up on that race.
-        while (mic_wanted.load() && !mic.open(error))
+        while (mic_wanted.load() && mic_generation.load() == gen && !mic.open(error))
         {
             if (attempts++ == 0 || attempts % 20 == 0)
             {
@@ -746,14 +752,14 @@ void mic_relay_loop()
             }
             ::usleep(100 * 1000);
         }
-        if (!mic_wanted.load())
+        if (!mic_wanted.load() || mic_generation.load() != gen)
         {
             continue;
         }
         const int rate = mic.rate();
         bool reported = false;
         std::vector<int16_t> frame;
-        while (mic_wanted.load())
+        while (mic_wanted.load() && mic_generation.load() == gen)
         {
             int fd = -1;
             if (!mic_connect(&fd, rate))
@@ -766,9 +772,10 @@ void mic_relay_loop()
                 ::usleep(1000 * 1000);
                 continue;
             }
+            mic_active_fd.store(fd);
             reported = false;
             std::printf("[voice] mic relay attached rate=%d\n", rate);
-            while (mic_wanted.load())
+            while (mic_wanted.load() && mic_generation.load() == gen)
             {
                 if (!mic.pop(frame))
                 {
@@ -781,9 +788,11 @@ void mic_relay_loop()
                     break;
                 }
             }
+            int expected = fd;
+            mic_active_fd.compare_exchange_strong(expected, -1);
             ::close(fd);
             std::printf("[voice] mic relay lost\n");
-            if (!mic_wanted.load())
+            if (!mic_wanted.load() || mic_generation.load() != gen)
             {
                 break;
             }
@@ -797,7 +806,13 @@ void mic_relay_loop()
 
 void start_mic_relay()
 {
+    mic_generation.fetch_add(1);
     mic_wanted.store(true);
+    const int old = mic_active_fd.exchange(-1);
+    if (old >= 0)
+    {
+        ::shutdown(old, SHUT_RDWR);
+    }
     if (mic_thread_started.exchange(true))
     {
         return;
@@ -808,6 +823,11 @@ void start_mic_relay()
 void stop_mic_relay()
 {
     mic_wanted.store(false);
+    const int old = mic_active_fd.exchange(-1);
+    if (old >= 0)
+    {
+        ::shutdown(old, SHUT_RDWR);
+    }
 }
 
 } // namespace voice::bg

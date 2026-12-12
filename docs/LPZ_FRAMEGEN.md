@@ -56,12 +56,15 @@ same focus/close transitions.
 
 ## What PSCord cannot do to LPZ
 
-The daemon renames itself `pscord`. On start it kills only `party-audio*`
-stragglers and the previous daemon pid, and that pid must still hold port 9191
-and match the start time it logged. It never kills by the name `payload.elf`,
-which is also what LPZ appears as, so restarting the daemon cannot take frame
-generation down. Go Live also never writes the game's video output; it only
-reads the system encoder.
+The daemon renames itself `pscord`, and the background audio pump renames
+itself `party-audio` (`sceKernelSetProcessName`). On start, the daemon kills
+only `party-audio*` stragglers and its own previous pid (verified against port
+9191 and the start time it logged), and `party-audio-pump.elf` kills only
+`party-audio*` processes or its own prior verified pid and start time. Neither
+ever kills by the generic name `payload.elf`, which is also what LPZ appears as,
+so joining voice or restarting the daemon cannot take frame generation down. Go
+Live also never writes the game's video output; it only reads the system
+encoder.
 
 ## What to do
 

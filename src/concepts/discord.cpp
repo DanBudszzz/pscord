@@ -513,12 +513,41 @@ class Discord final : public app::Concept
             feedback.play(audio::Cue::modal_open);
             return;
         }
+        if (snap_.incoming_call.ringing && snap_.voice_channel_id.empty())
+        {
+            if (input.is_pressed(Action::jump_next))
+            {
+                dc::Client::instance().accept_call();
+                call_view_ = true;
+                feedback.play(audio::Cue::select);
+                return;
+            }
+            if (input.is_pressed(Action::north))
+            {
+                dc::Client::instance().decline_call();
+                feedback.play(audio::Cue::back);
+                return;
+            }
+        }
         if (input.is_pressed(Action::north) && !snap_.voice_channel_id.empty())
         {
             dc::Client::instance().leave_voice();
             call_view_ = false;
             feedback.play(audio::Cue::back);
             return;
+        }
+        if (input.is_pressed(Action::north) && snap_.voice_channel_id.empty())
+        {
+            if (const dc::Channel *dm = dm_call_target())
+            {
+                if (snap_.active_calls.count(dm->id))
+                    dc::Client::instance().join_voice(std::string(), dm->id);
+                else
+                    dc::Client::instance().start_dm_call(dm->id);
+                call_view_ = true;
+                feedback.play(audio::Cue::select);
+                return;
+            }
         }
         if (input.is_pressed(Action::back) && in_call_view())
         {
@@ -575,6 +604,8 @@ class Discord final : public app::Concept
             draw_logout(frame.overlay);
         if (!snap_.invite.code.empty() && snap_.state == dc::State::ready && !composing_)
             draw_invite(frame.overlay);
+        if (snap_.incoming_call.ringing && snap_.state == dc::State::ready)
+            draw_incoming_call(frame.overlay);
         if (update::Updater::instance().blocking())
             draw_update(frame.overlay);
     }
@@ -808,6 +839,39 @@ class Discord final : public app::Concept
             draw_focus_ring(over, invite_focus_ == 0 || joined ? join : later, 6);
     }
 
+    void draw_incoming_call(gfx::DrawList &over) const
+    {
+        const auto &fonts = context_.fonts;
+        const Rect card{1920 - 520 - 24, 88, 520, 108};
+        over.shadow(card, 12, 32, Color::rgb(0x000000, 0.45f));
+        over.bordered_rect(card, 12, palette::panel, 2, palette::green);
+        over.circle(card.x + 28, card.y + 34, 8, palette::green);
+        label(over, fonts.semibold, snap_.incoming_call.caller_name, card.x + 48, card.y + 42, 23,
+              palette::header, card.w - 72);
+        ui::text(over, fonts.regular, T("Incoming call"), card.x + 48, card.y + 68, 18,
+                 palette::muted);
+        if (snap_.voice_channel_id.empty())
+        {
+            const ui::Hint hints[] = {
+                {ui::Button::r2, T("Answer")},
+                {ui::Button::triangle, T("Decline")},
+            };
+            ui::HintLayout layout;
+            layout.size = 24;
+            layout.text_size = 18;
+            layout.cy = card.y + 88;
+            layout.item_gap = 20;
+            ui::GlyphStyle style = ui::GlyphStyle::dark();
+            style.label = palette::header;
+            ui::draw_hints(over, fonts, style, hints, 2, card.x + card.w - 18, true, layout);
+        }
+        else
+        {
+            ui::text(over, fonts.regular, T("Leave current call to answer"),
+                     card.x + card.w - 18, card.y + 92, 17, palette::muted, gfx::Align::right);
+        }
+    }
+
     void draw_logout(gfx::DrawList &over) const
     {
         const auto &fonts = context_.fonts;
@@ -932,6 +996,20 @@ class Discord final : public app::Concept
         return open && !is_dm(*open) && !in_call_view();
     }
 
+    const dc::Channel *dm_call_target() const
+    {
+        if (const dc::Channel *open = open_channel(); open && is_dm(*open))
+            return open;
+        if (guild_ == 0 && column_ == Column::channels)
+        {
+            const auto &list = channels();
+            if (channel_ >= 0 && channel_ < static_cast<int>(list.size()) &&
+                is_dm(list[static_cast<std::size_t>(channel_)]))
+                return &list[static_cast<std::size_t>(channel_)];
+        }
+        return nullptr;
+    }
+
     const dc::Channel *call_channel() const
     {
         for (const dc::Guild &g : snap_.guilds)
@@ -956,8 +1034,12 @@ class Discord final : public app::Concept
         const float w = 1920 - x0;
         list.rounded_rect({x0, 0, w, 1080}, 0, Color::rgb(0x000000));
 
-        discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
-        label(list, fonts.semibold, call.name, x0 + 70, 45, 24, palette::header, 700);
+        if (is_dm(call))
+            draw_avatar(list, call.icon_url, x0 + 42, 36, 18, call.id, call.name);
+        else
+            discord::draw_channel_icon(list, call.type, false, x0 + 24, 36, 36, palette::faint);
+        label(list, fonts.semibold, call.name, x0 + (is_dm(call) ? 72 : 70), 45, 24,
+              palette::header, 700);
         const ui::Hint hints[] = {
             {ui::Button::r2, snap_.voice_muted ? T("Unmute") : T("Mute")},
             {ui::Button::l2, status.stream         ? T("Stop Streaming")
@@ -1887,6 +1969,11 @@ class Discord final : public app::Concept
             draw_badge(list, fonts, right, cy, c.mentions, palette::clear);
             right -= 40;
         }
+        if (is_dm(c) && (snap_.active_calls.count(c.id) > 0 || !c.voice_users.empty()))
+        {
+            list.circle(right - 10, cy, 6, palette::green);
+            right -= 28;
+        }
         float name_x;
         if (is_dm(c))
         {
@@ -1940,7 +2027,7 @@ class Discord final : public app::Concept
         for (const dc::Guild &g : snap_.guilds)
             for (const dc::Channel &c : g.channels)
                 if (c.id == snap_.voice_channel_id)
-                    where = c.name + " / " + g.name;
+                    where = g.id.empty() ? c.name : (c.name + " / " + g.name);
         const std::string detail = failed ? call.text : (call.e2ee ? "🔒 " : "") + where;
         const ui::GlyphStyle glyphs = ui::GlyphStyle::dark();
         const float button_w = ui::button_width(ui::Button::triangle, 28);
@@ -1974,15 +2061,20 @@ class Discord final : public app::Concept
     void draw_header(gfx::DrawList &list, const dc::Channel *open) const
     {
         const auto &fonts = context_.fonts;
+        const dc::Channel *dm = snap_.voice_channel_id.empty() ? dm_call_target() : nullptr;
+        const char *north_label =
+            !snap_.voice_channel_id.empty()
+                ? T("Leave Voice")
+                : (dm && snap_.active_calls.count(dm->id) ? T("Join Call") : T("Call"));
         const ui::Hint hints[] = {
             {ui::Button::cross, T("Open")},
             {ui::Button::circle, T("Back")},
             {ui::Button::l1, T("Server"), ui::Button::r1},
             {ui::Button::square, T("Message")},
             {ui::Button::options, T("Settings")},
-            {ui::Button::triangle, T("Leave Voice")},
+            {ui::Button::triangle, north_label},
         };
-        const int hint_count = snap_.voice_channel_id.empty() ? 5 : 6;
+        const int hint_count = (!snap_.voice_channel_id.empty() || dm != nullptr) ? 6 : 5;
         ui::HintLayout hint_layout;
         hint_layout.size = 30;
         hint_layout.text_size = 20;

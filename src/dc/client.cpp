@@ -21,6 +21,7 @@
 #include "dc/net/websocket.hpp"
 #include "dc/markdown.hpp"
 #include "dc/presence.hpp"
+#include "dc/voice_protocol.hpp"
 #include "i18n/i18n.hpp"
 #include "dc/web_page.hpp"
 #include "dc/util/base64.hpp"
@@ -923,9 +924,7 @@ void Client::rejoin_voice()
     voice_armed_session_.clear();
     std::printf("[voice] rejoin guild=%s channel=%s\n", voice_guild_.c_str(),
                 voice_channel_.c_str());
-    gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ + "\",\"channel_id\":\"" +
-                 voice_channel_ + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                 ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
+    gateway_send(voice_state_op4_json(voice_guild_, voice_channel_, voice_muted_, voice_deafened_));
     const std::string guild = voice_guild_;
     const std::string channel = voice_channel_;
     update(
@@ -1070,15 +1069,17 @@ void Client::join_voice(const std::string &guild_id, const std::string &channel_
     post(
         [this, guild_id, channel_id]
         {
-            if (guild_id.empty() || (guild_id == voice_guild_ && channel_id == voice_channel_))
+            if (channel_id.empty() || (guild_id == voice_guild_ && channel_id == voice_channel_))
             {
                 return;
             }
+            voice_ringing_ = false;
             voice::bg::leave(nullptr);
             voice::Engine::instance().stop();
             // Same guild keeps the voice server token. Discord often sends only a
             // new session id when the channel changes, and the old token still works.
-            if (guild_id != voice_guild_)
+            // DM calls (empty guild_id) each have their own voice server and token.
+            if (guild_id != voice_guild_ || guild_id.empty())
             {
                 voice_token_.clear();
                 voice_endpoint_.clear();
@@ -1090,15 +1091,99 @@ void Client::join_voice(const std::string &guild_id, const std::string &channel_
             voice_armed_session_.clear();
             voice_wait_since_ = std::chrono::steady_clock::now();
             voice_wait_retried_ = false;
-            gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + guild_id + "\",\"channel_id\":\"" +
-                         channel_id + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                         ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
+            gateway_send(voice_state_op4_json(guild_id, channel_id, voice_muted_, voice_deafened_));
             update(
                 [&](Snapshot &s)
                 {
                     s.voice_guild_id = guild_id;
                     s.voice_channel_id = channel_id;
+                    if (s.incoming_call.channel_id == channel_id)
+                    {
+                        s.incoming_call = IncomingCall{};
+                    }
                 });
+        });
+}
+
+void Client::start_dm_call(const std::string &channel_id)
+{
+    if (channel_id.empty())
+    {
+        return;
+    }
+    post(
+        [this, channel_id]
+        {
+            if (!(voice_guild_.empty() && voice_channel_ == channel_id))
+            {
+                voice::bg::leave(nullptr);
+                voice::Engine::instance().stop();
+                voice_token_.clear();
+                voice_endpoint_.clear();
+                voice_guild_.clear();
+                voice_channel_ = channel_id;
+                remember_voice();
+                voice_session_.clear();
+                voice_armed_session_.clear();
+                voice_wait_since_ = std::chrono::steady_clock::now();
+                voice_wait_retried_ = false;
+                gateway_send(
+                    voice_state_op4_json(std::string(), channel_id, voice_muted_, voice_deafened_));
+                update(
+                    [&](Snapshot &s)
+                    {
+                        s.voice_guild_id.clear();
+                        s.voice_channel_id = channel_id;
+                        if (s.incoming_call.channel_id == channel_id)
+                        {
+                            s.incoming_call = IncomingCall{};
+                        }
+                    });
+            }
+            voice_ringing_ = true;
+            const net::Response r =
+                net::request("POST", std::string(kApi) + "/channels/" + channel_id + "/call/ring",
+                             api_headers(token_), "{\"recipients\":null}");
+            std::printf("[voice] call/ring channel=%s status=%d\n", channel_id.c_str(), r.status);
+        });
+}
+
+void Client::accept_call()
+{
+    std::string channel_id;
+    update(
+        [&](Snapshot &s)
+        {
+            channel_id = s.incoming_call.channel_id;
+            s.incoming_call = IncomingCall{};
+        });
+    if (!channel_id.empty())
+    {
+        join_voice(std::string(), channel_id);
+    }
+}
+
+void Client::decline_call()
+{
+    std::string channel_id;
+    update(
+        [&](Snapshot &s)
+        {
+            channel_id = s.incoming_call.channel_id;
+            s.incoming_call = IncomingCall{};
+        });
+    if (channel_id.empty())
+    {
+        return;
+    }
+    post(
+        [this, channel_id]
+        {
+            const net::Response r = net::request(
+                "POST", std::string(kApi) + "/channels/" + channel_id + "/call/stop-ringing",
+                api_headers(token_), "{\"recipients\":null}");
+            std::printf("[voice] call/stop-ringing channel=%s status=%d\n", channel_id.c_str(),
+                        r.status);
         });
 }
 
@@ -1110,10 +1195,17 @@ void Client::leave_voice()
             voice::bg::leave(nullptr);
             voice::bg::stop_mic_relay();
             voice::Engine::instance().stop();
-            if (!voice_guild_.empty())
+            if (voice_guild_.empty() && voice_ringing_ && !voice_channel_.empty())
             {
-                gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ +
-                             "\",\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}");
+                net::request("POST",
+                             std::string(kApi) + "/channels/" + voice_channel_ +
+                                 "/call/stop-ringing",
+                             api_headers(token_), "{\"recipients\":null}");
+            }
+            voice_ringing_ = false;
+            if (!voice_channel_.empty())
+            {
+                gateway_send(voice_state_op4_json(voice_guild_, std::string(), false, false));
             }
             voice_guild_.clear();
             voice_channel_.clear();
@@ -1157,10 +1249,7 @@ void Client::set_voice_flags(bool muted, bool deafened)
             }
             if (!voice_channel_.empty())
             {
-                gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ +
-                             "\",\"channel_id\":\"" + voice_channel_ +
-                             "\",\"self_mute\":" + (muted ? "true" : "false") +
-                             ",\"self_deaf\":" + (deafened ? "true" : "false") + "}}");
+                gateway_send(voice_state_op4_json(voice_guild_, voice_channel_, muted, deafened));
             }
             update([&](Snapshot &s) { s.voice_muted = muted; });
         });
@@ -1252,7 +1341,8 @@ void Client::maybe_start_voice()
     info.endpoint = voice_endpoint_;
     info.token = voice_token_;
     info.session_id = voice_session_;
-    info.server_id = voice_guild_;
+    info.guild_id = voice_guild_;
+    info.server_id = voice_identify_server_id(voice_guild_, voice_channel_);
     info.channel_id = voice_channel_;
     info.user_id = me_id_;
     voice_armed_session_ = voice_session_;
@@ -1304,6 +1394,15 @@ void Client::voice_state(const void *state, const std::string &guild_id)
         joined.name = nick && *nick ? nick : display_name(member_user);
         joined.avatar_url = avatar_url(member_user);
     }
+    else if (guild_id.empty())
+    {
+        auto it = dm_users_.find(user);
+        if (it != dm_users_.end())
+        {
+            joined.name = it->second.name;
+            joined.avatar_url = it->second.avatar_url;
+        }
+    }
     joined.muted = muted;
     joined.deafened = deafened;
     update(
@@ -1332,11 +1431,24 @@ void Client::voice_state(const void *state, const std::string &guild_id)
             {
                 if (c.id == channel)
                 {
+                    if (joined.name.empty())
+                    {
+                        if (user == s.me_id)
+                        {
+                            joined.name = s.me;
+                            joined.avatar_url = s.me_avatar;
+                        }
+                        else if (c.type == 1)
+                        {
+                            joined.name = c.name;
+                            joined.avatar_url = c.icon_url;
+                        }
+                    }
                     c.voice_users.push_back(joined);
                 }
             }
         });
-    if (joined.name.empty() && !channel.empty())
+    if (joined.name.empty() && !channel.empty() && !guild_id.empty())
     {
         request_members(guild_id, {user});
     }
@@ -1430,16 +1542,14 @@ void Client::voice_watchdog()
                     voice_token_.empty() ? "no" : "yes");
         voice_token_.clear();
         voice_endpoint_.clear();
-        gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ + "\",\"channel_id\":\"" +
-                     voice_channel_ + "\",\"self_mute\":" + (voice_muted_ ? "true" : "false") +
-                     ",\"self_deaf\":" + (voice_deafened_ ? "true" : "false") + "}}");
+        gateway_send(
+            voice_state_op4_json(voice_guild_, voice_channel_, voice_muted_, voice_deafened_));
     }
     else if (voice_wait_retried_ && waited >= 20)
     {
         std::printf("[voice] giving up guild=%s channel=%s\n", voice_guild_.c_str(),
                     voice_channel_.c_str());
-        gateway_send("{\"op\":4,\"d\":{\"guild_id\":\"" + voice_guild_ +
-                     "\",\"channel_id\":null,\"self_mute\":false,\"self_deaf\":false}}");
+        gateway_send(voice_state_op4_json(voice_guild_, std::string(), false, false));
         voice_guild_.clear();
         voice_channel_.clear();
         voice_session_.clear();
@@ -1513,10 +1623,10 @@ void Client::remote_watchdog()
     if (verb == "join")
     {
         const auto split = rest.find(' ');
-        const std::string guild = rest.substr(0, split);
+        const std::string guild = bg_decode_guild(rest.substr(0, split));
         const std::string channel =
             split == std::string::npos ? std::string() : rest.substr(split + 1);
-        if (!guild.empty() && !channel.empty())
+        if (!channel.empty())
         {
             std::printf("[remote] join guild=%s channel=%s\n", guild.c_str(), channel.c_str());
             join_voice(guild, channel);
@@ -2253,9 +2363,15 @@ void Client::handle_dispatch(const std::string &type, const void *data)
             std::string avatar;
         };
         std::map<std::string, UserInfo> users;
+        dm_users_.clear();
+        dm_users_[me_id] = {me_id, me, me_avatar, false, false};
         yyjson_arr_foreach(yyjson_obj_get(d, "users"), idx, max, v)
         {
-            users[str(v, "id")] = {display_name(v), avatar_url(v)};
+            const std::string uid = str(v, "id");
+            const std::string uname = display_name(v);
+            const std::string uava = avatar_url(v);
+            users[uid] = {uname, uava};
+            dm_users_[uid] = {uid, uname, uava, false, false};
         }
 
         std::map<std::string, std::pair<std::string, int>> reads;
@@ -2314,10 +2430,17 @@ void Client::handle_dispatch(const std::string &type, const void *data)
             std::string names;
             yyjson_arr_foreach(yyjson_obj_get(v, "recipients"), i2, m2, r)
             {
-                names += (names.empty() ? "" : ", ") + display_name(r);
+                const std::string rid = str(r, "id");
+                const std::string rname = display_name(r);
+                const std::string rava = avatar_url(r);
+                if (!rid.empty())
+                {
+                    dm_users_[rid] = {rid, rname, rava, false, false};
+                }
+                names += (names.empty() ? "" : ", ") + rname;
                 if (c.icon_url.empty())
                 {
-                    c.icon_url = avatar_url(r);
+                    c.icon_url = rava;
                 }
             }
             yyjson_arr_foreach(yyjson_obj_get(v, "recipient_ids"), i2, m2, r)
@@ -2533,7 +2656,13 @@ void Client::handle_dispatch(const std::string &type, const void *data)
                 s.me_avatar = me_avatar;
                 me_id_ = me_id;
                 s.guilds = std::move(guilds);
+                s.active_calls.clear();
+                s.incoming_call = IncomingCall{};
             });
+        yyjson_arr_foreach(yyjson_obj_get(d, "calls"), idx, max, v)
+        {
+            handle_dispatch("CALL_CREATE", v);
+        }
         check_invite();
         post([this] { rejoin_voice(); });
     }
@@ -2752,10 +2881,13 @@ void Client::handle_dispatch(const std::string &type, const void *data)
     }
     else if (type == "VOICE_SERVER_UPDATE")
     {
-        std::printf("[voice] event server guild=%s endpoint=%s have_token=%d wanted=%s\n",
-                    str(d, "guild_id"), str(d, "endpoint"),
-                    yyjson_get_str(yyjson_obj_get(d, "token")) ? 1 : 0, voice_guild_.c_str());
-        if (str(d, "guild_id") == voice_guild_ && !voice_guild_.empty())
+        std::printf("[voice] event server guild=%s channel=%s endpoint=%s have_token=%d "
+                    "wanted=%s/%s\n",
+                    str(d, "guild_id"), str(d, "channel_id"), str(d, "endpoint"),
+                    yyjson_get_str(yyjson_obj_get(d, "token")) ? 1 : 0, voice_guild_.c_str(),
+                    voice_channel_.c_str());
+        if (voice_server_matches(voice_guild_, voice_channel_, str(d, "guild_id"),
+                                 str(d, "channel_id")))
         {
             const std::string token = str(d, "token");
             const std::string endpoint = str(d, "endpoint");
@@ -2777,6 +2909,127 @@ void Client::handle_dispatch(const std::string &type, const void *data)
                         voice_token_.empty() ? "no" : "yes");
             maybe_start_voice();
         }
+    }
+    else if (type == "CALL_CREATE" || type == "CALL_UPDATE")
+    {
+        const std::string channel_id = str(d, "channel_id");
+        if (channel_id.empty())
+        {
+            return;
+        }
+        bool ringing_me = false;
+        yyjson_arr_foreach(yyjson_obj_get(d, "ringing"), idx, max, v)
+        {
+            const char *rid = yyjson_get_str(v);
+            if (rid && me_id_ == rid)
+            {
+                ringing_me = true;
+                break;
+            }
+        }
+        std::vector<VoiceUser> call_users;
+        yyjson_arr_foreach(yyjson_obj_get(d, "voice_states"), idx, max, v)
+        {
+            const std::string cid = str(v, "channel_id");
+            if (cid != channel_id)
+            {
+                continue;
+            }
+            VoiceUser u;
+            u.id = str(v, "user_id");
+            u.muted = yyjson_get_bool(yyjson_obj_get(v, "self_mute")) ||
+                      yyjson_get_bool(yyjson_obj_get(v, "mute"));
+            u.deafened = yyjson_get_bool(yyjson_obj_get(v, "self_deaf")) ||
+                         yyjson_get_bool(yyjson_obj_get(v, "deaf"));
+            auto it = dm_users_.find(u.id);
+            if (it != dm_users_.end())
+            {
+                u.name = it->second.name;
+                u.avatar_url = it->second.avatar_url;
+            }
+            call_users.push_back(std::move(u));
+        }
+        std::string incoming_note;
+        update(
+            [&](Snapshot &s)
+            {
+                s.active_calls.insert(channel_id);
+                Guild *dms = find_guild(s, std::string());
+                std::string caller_name;
+                if (dms)
+                {
+                    for (Channel &c : dms->channels)
+                    {
+                        if (c.id == channel_id)
+                        {
+                            caller_name = c.name;
+                            if (!call_users.empty())
+                            {
+                                for (VoiceUser &cu : call_users)
+                                {
+                                    if (cu.name.empty() && c.type == 1)
+                                    {
+                                        cu.name = c.name;
+                                        cu.avatar_url = c.icon_url;
+                                    }
+                                }
+                                c.voice_users = call_users;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (ringing_me && channel_id != voice_channel_)
+                {
+                    if (caller_name.empty())
+                    {
+                        caller_name = i18n::T("Incoming call");
+                    }
+                    const bool first_ring =
+                        !s.incoming_call.ringing || s.incoming_call.channel_id != channel_id;
+                    s.incoming_call = {channel_id, caller_name, true};
+                    if (first_ring)
+                    {
+                        incoming_note = i18n::T("Incoming call from %s", caller_name);
+                    }
+                }
+                else if (!ringing_me && s.incoming_call.channel_id == channel_id)
+                {
+                    s.incoming_call = IncomingCall{};
+                }
+            });
+        if (!incoming_note.empty())
+        {
+            notify(incoming_note);
+        }
+    }
+    else if (type == "CALL_DELETE")
+    {
+        const std::string channel_id = str(d, "channel_id");
+        if (channel_id.empty())
+        {
+            return;
+        }
+        update(
+            [&](Snapshot &s)
+            {
+                s.active_calls.erase(channel_id);
+                if (s.incoming_call.channel_id == channel_id)
+                {
+                    s.incoming_call = IncomingCall{};
+                }
+                if (Guild *dms = find_guild(s, std::string()))
+                {
+                    for (Channel &c : dms->channels)
+                    {
+                        if (c.id == channel_id)
+                        {
+                            c.voice_users.clear();
+                            break;
+                        }
+                    }
+                }
+            });
     }
 }
 

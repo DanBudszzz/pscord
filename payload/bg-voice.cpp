@@ -13,6 +13,7 @@
 #include "audio/stream_ring.hpp"
 #include "dc/net/tls.hpp"
 #include "dc/presence_gateway.hpp"
+#include "dc/voice_protocol.hpp"
 #include "gamebase/gamebase.h"
 #include "gamebase/gamebase_api.h"
 #include "gamebase/kmem_lock.h"
@@ -148,6 +149,7 @@ std::atomic<bool> g_audio_started{false};
 // The app holds this socket open and writes a byte every ten seconds. When it
 // goes away (closed for a game, or suspended) the daemon owns presence.
 std::atomic<int> g_link{-1};
+std::atomic<int> g_mic_fd{-1};
 
 // The voice channel the app joined last. Go Live publishes to it when the app
 // is gone, so the target must outlive the JOIN command that named it.
@@ -223,6 +225,8 @@ void mic_reader(int fd, int rate) {
         }
     }
     voice::MicRelay::instance().detach(generation);
+    int expected = fd;
+    g_mic_fd.compare_exchange_strong(expected, -1);
     ::close(fd);
     log_line("mic relay lost");
 }
@@ -776,7 +780,7 @@ std::string handle(const std::string& line) {
                 if (!g_voice_known) {
                     return "ERR no_voice";
                 }
-                dc::presence::set_stream_target(g_voice_info.server_id, g_voice_info.channel_id,
+                dc::presence::set_stream_target(g_voice_info.guild_id, g_voice_info.channel_id,
                                                 g_voice_info.session_id, g_voice_info.user_id);
             }
             dc::presence::set_stream_options(options);
@@ -807,7 +811,7 @@ std::string handle(const std::string& line) {
         }
         return "ERR stream";
     }
-    if (parts[0] == "JOIN" && parts.size() == 8) {
+    if (parts[0] == "JOIN" && (parts.size() == 8 || parts.size() == 9)) {
         voice::JoinInfo info;
         info.endpoint = parts[1];
         info.token = parts[2];
@@ -815,12 +819,17 @@ std::string handle(const std::string& line) {
         info.server_id = parts[4];
         info.channel_id = parts[5];
         info.user_id = parts[6];
+        if (parts.size() == 9) {
+            info.guild_id = dc::bg_decode_guild(parts[8]);
+        } else {
+            info.guild_id = (parts[4] == parts[5]) ? std::string() : parts[4];
+        }
         {
             std::lock_guard<std::mutex> hold(g_voice_mu);
             g_voice_info = info;
             g_voice_known = true;
         }
-        dc::presence::set_stream_target(info.server_id, info.channel_id, info.session_id,
+        dc::presence::set_stream_target(info.guild_id, info.channel_id, info.session_id,
                                         info.user_id);
         ensure_audio();
         voice::Engine::instance().start(info);
@@ -838,7 +847,7 @@ std::string handle(const std::string& line) {
         }
         switch (command.kind) {
         case dc::presence::VoiceCommand::Kind::join:
-            return "OK join " + command.guild_id + " " + command.channel_id;
+            return "OK join " + dc::bg_encode_guild(command.guild_id) + " " + command.channel_id;
         case dc::presence::VoiceCommand::Kind::leave:
             return "OK leave";
         case dc::presence::VoiceCommand::Kind::flags:
@@ -965,12 +974,13 @@ int main() {
             g_voice_info.token = change.token;
             g_voice_info.session_id = change.session_id;
             g_voice_info.server_id = change.server_id;
+            g_voice_info.guild_id = change.guild_id;
             g_voice_info.channel_id = change.channel_id;
             g_voice_info.user_id = change.user_id;
             g_voice_known = true;
             info = g_voice_info;
         }
-        dc::presence::set_stream_target(info.server_id, info.channel_id, info.session_id,
+        dc::presence::set_stream_target(info.guild_id, info.channel_id, info.session_id,
                                         info.user_id);
         const bool muted = voice::Engine::instance().status().muted;
         voice::Engine::instance().start(info);
@@ -1115,6 +1125,10 @@ int main() {
                 }
             }
             ::send(fd, "OK\n", 3, 0);
+            const int old = g_mic_fd.exchange(fd);
+            if (old >= 0) {
+                ::shutdown(old, SHUT_RDWR);
+            }
             std::thread(mic_reader, fd, rate).detach();
             continue;
         }

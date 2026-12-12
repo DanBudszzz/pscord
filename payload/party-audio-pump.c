@@ -28,6 +28,8 @@
 #include <string.h>
 #include <unistd.h>
 
+extern int sceKernelSetProcessName(const char *name);
+
 enum { kPort = 9191, kFrames = 256, kBytes = kFrames * 2 * sizeof(int16_t) };
 
 static FILE *g_log;
@@ -330,8 +332,7 @@ static const char *const kAudioTargets[] = {
 
 static void unstick_audio_targets(void) {
     /* CONT only — PT_DETACH from a non-tracer hangs on Orbis when another
-     * payload still holds the attach (elfldr names us payload.elf, so old
-     * pumps are easy to miss by name). */
+     * payload still holds the attach. */
     for (int i = 0; kAudioTargets[i]; ++i) {
         const pid_t p = find_pid(kAudioTargets[i]);
         if (p > 1)
@@ -339,33 +340,39 @@ static void unstick_audio_targets(void) {
     }
 }
 
-static pid_t read_bg_voice_pid(void) {
-    FILE *f = fopen("/data/ps5discord/bg-voice.log", "r");
-    if (!f)
+static long long proc_start_time(pid_t target) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0))
         return -1;
-    char line[512];
-    pid_t last = -1;
-    while (fgets(line, sizeof line, f)) {
-        char *s = strstr(line, "pid=");
-        if (s && strstr(line, "bg-voice")) {
-            const int p = atoi(s + 4);
-            if (p > 1)
-                last = (pid_t)p;
+    char *buf = malloc(size);
+    if (!buf || sysctl(mib, 4, buf, &size, NULL, 0)) {
+        free(buf);
+        return -1;
+    }
+    long long start = -1;
+    for (char *p = buf; p < buf + size;) {
+        struct kinfo_proc *ki = (struct kinfo_proc *)p;
+        p += ki->ki_structsize ? ki->ki_structsize : sizeof(*ki);
+        if (ki->ki_pid == target) {
+            start = (long long)ki->ki_start.tv_sec;
+            break;
         }
     }
-    fclose(f);
-    return last;
+    free(buf);
+    return start;
 }
 
 static void kill_other_pumps(void) {
-    /* elfldr names us payload.elf — kill prior pumps, keep bg-voice. */
-    const pid_t keep = read_bg_voice_pid();
+    /* Never kill "payload.elf" by name: other resident payloads (such as LPZ
+     * Framegen) also appear as "payload.elf". Only kill processes named
+     * "party-audio*" or a matching prior pid+start_time from our own pidfile. */
+    int old = 0;
+    long long old_start = 0;
     FILE *pf = fopen("/data/ps5discord/party-audio-pump.pid", "r");
     if (pf) {
-        int old = 0;
-        if (fscanf(pf, "%d", &old) == 1 && old > 1 && old != (int)getpid()) {
-            LG("kill previous pump pid=%d = %d\n", old, kill((pid_t)old, SIGKILL));
-        }
+        if (fscanf(pf, "%d %lld", &old, &old_start) < 1)
+            old = 0;
         fclose(pf);
     }
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
@@ -377,19 +384,25 @@ static void kill_other_pumps(void) {
         free(buf);
         return;
     }
+    int killed = 0;
     for (char *p = buf; p < buf + size;) {
         struct kinfo_proc *ki = (struct kinfo_proc *)p;
         p += ki->ki_structsize ? ki->ki_structsize : sizeof(*ki);
         if (ki->ki_pid <= 1 || ki->ki_pid == getpid())
             continue;
-        if (!strncmp(ki->ki_comm, "party-audio", 11) ||
-            (!strcmp(ki->ki_comm, "payload.elf") && ki->ki_pid != keep)) {
-            LG("kill %s %d = %d (keep_bg=%d)\n", ki->ki_comm, ki->ki_pid,
-               kill(ki->ki_pid, SIGKILL), (int)keep);
+        const int is_named = !strncmp(ki->ki_comm, "party-audio", 11);
+        const int is_old =
+            old > 1 && ki->ki_pid == (pid_t)old &&
+            (is_named || (!strcmp(ki->ki_comm, "payload.elf") && old_start > 0 &&
+                          (long long)ki->ki_start.tv_sec == old_start));
+        if (is_named || is_old) {
+            LG("kill %s %d = %d\n", ki->ki_comm, ki->ki_pid, kill(ki->ki_pid, SIGKILL));
+            killed = 1;
         }
     }
     free(buf);
-    usleep(200 * 1000);
+    if (killed)
+        usleep(200 * 1000);
     unstick_audio_targets();
 }
 
@@ -460,20 +473,23 @@ static int play_grain(pid_t pid, long handle, intptr_t buf, intptr_t fn_out, con
 }
 
 int main(void) {
+    const int name_rc = sceKernelSetProcessName("party-audio");
     g_log = fopen("/data/ps5discord/party-audio-pump.log", "w");
     if (!g_log)
         return 1;
-    {
-        FILE *pf = fopen("/data/ps5discord/party-audio-pump.pid", "w");
-        if (pf) {
-            fprintf(pf, "%d\n", (int)getpid());
-            fclose(pf);
-        }
-    }
-    LG("party-audio-pump starting (ptrace, no periodic detach) pid=%d\n", (int)getpid());
+    LG("party-audio-pump starting (ptrace, no periodic detach) pid=%d name=%d\n", (int)getpid(),
+       name_rc);
     LG("kill_other_pumps begin\n");
     kill_other_pumps();
     LG("kill_other_pumps done\n");
+    {
+        const long long self_start = proc_start_time(getpid());
+        FILE *pf = fopen("/data/ps5discord/party-audio-pump.pid", "w");
+        if (pf) {
+            fprintf(pf, "%d %lld\n", (int)getpid(), self_start);
+            fclose(pf);
+        }
+    }
 
     static const char *const kernel_libs[] = {"libkernel.sprx", "libkernel_sys.sprx",
                                               "libkernel_web.sprx", NULL};

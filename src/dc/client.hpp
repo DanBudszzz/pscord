@@ -207,6 +207,13 @@ struct Invite
     Join join = Join::idle;
 };
 
+struct IncomingCall
+{
+    std::string channel_id;
+    std::string caller_name;
+    bool ringing = false;
+};
+
 struct Snapshot
 {
     uint64_t revision = 0;
@@ -230,9 +237,11 @@ struct Snapshot
     bool loading_posts = false;
     std::vector<Message> messages;
     std::vector<Member> members;
-    std::string voice_guild_id; // the call we are in, if any
+    std::string voice_guild_id; // the call we are in, if any; empty for DM calls
     std::string voice_channel_id;
     bool voice_muted = false;
+    IncomingCall incoming_call;
+    std::set<std::string> active_calls; // DM channel IDs with an active call
     Invite invite;
 };
 
@@ -256,6 +265,9 @@ class Client
     void open_post(const std::string &forum_id, const std::string &post_id);
     void send_message(const std::string &text);
     void join_voice(const std::string &guild_id, const std::string &channel_id);
+    void start_dm_call(const std::string &channel_id);
+    void accept_call();
+    void decline_call();
     void leave_voice();
     void set_voice_muted(bool muted);
     void set_voice_deafened(bool deafened);
@@ -355,6 +367,8 @@ class Client
     bool voice_wait_retried_ = false;
     bool voice_muted_ = false;
     bool voice_deafened_ = false;
+    bool voice_ringing_ = false;
+    std::map<std::string, VoiceUser> dm_users_;
     std::chrono::steady_clock::time_point remote_poll_at_{};
     bool stream_screen_ = false;
     int stream_preset_ = 0;

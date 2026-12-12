@@ -449,6 +449,18 @@ TEST(WebRemote, QueuesAVoiceJoinForTheConsole)
     EXPECT_EQ(g_voice.channel_id, "7");
 }
 
+TEST(WebRemote, QueuesADmVoiceJoinWithEmptyGuild)
+{
+    g_voice_calls = 0;
+    const auto reply = call(request("POST", "/api/join?guild=&channel=7", "192.0.2.10:9192"));
+    ASSERT_TRUE(reply.handled);
+    EXPECT_TRUE(has(reply.text, "200 OK"));
+    EXPECT_EQ(g_voice_calls, 1);
+    EXPECT_EQ(g_voice.kind, dc::presence::VoiceCommand::Kind::join);
+    EXPECT_EQ(g_voice.guild_id, "");
+    EXPECT_EQ(g_voice.channel_id, "7");
+}
+
 TEST(WebRemote, EmptyJoinIsIgnored)
 {
     g_voice_calls = 0;

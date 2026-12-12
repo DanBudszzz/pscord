@@ -601,7 +601,8 @@ bool api_route(const std::string &path, bool post, int &code, std::string &body)
         command.kind = dc::presence::VoiceCommand::Kind::join;
         command.guild_id = query_value(path, "guild");
         command.channel_id = query_value(path, "channel");
-        if (snowflake(command.guild_id) && snowflake(command.channel_id))
+        if ((command.guild_id.empty() || snowflake(command.guild_id)) &&
+            snowflake(command.channel_id))
         {
             dc::presence::request_voice(command);
         }

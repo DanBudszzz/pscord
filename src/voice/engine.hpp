@@ -22,9 +22,10 @@ struct JoinInfo
     std::string endpoint; // host[:port], without a scheme
     std::string token;
     std::string session_id;
-    std::string server_id; // guild id
+    std::string server_id; // guild id, or channel id for DM calls
     std::string channel_id;
     std::string user_id;
+    std::string guild_id; // empty for DM calls
 };
 
 enum class Phase

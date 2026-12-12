@@ -7,6 +7,7 @@
 #include "dc/net/websocket.hpp"
 #include "dc/presence.hpp"
 #include "dc/stream_policy.hpp"
+#include "dc/voice_protocol.hpp"
 #include "voice/engine.hpp"
 
 #include <algorithm>
@@ -453,8 +454,32 @@ void directory_take_voice_state(const json &data)
     }
     const std::string guild_id = text_field(data, "guild_id");
     const std::string user_id = text_field(data, "user_id");
-    if (guild_id.empty() || user_id.empty())
+    if (user_id.empty())
     {
+        return;
+    }
+    const bool joined = data.contains("channel_id") && data["channel_id"].is_string();
+    const std::string channel = joined ? data["channel_id"].get<std::string>() : std::string();
+    if (guild_id.empty())
+    {
+        if (user_id == g_directory.self_id)
+        {
+            {
+                std::lock_guard<std::mutex> hold(g_self_mu);
+                g_self_flags.mute = data.value("self_mute", false);
+                g_self_flags.deaf = data.value("self_deaf", false);
+            }
+            if (channel.empty())
+            {
+                g_directory.current_channel.clear();
+                g_directory.current_guild.clear();
+            }
+            else
+            {
+                g_directory.current_guild.clear();
+                g_directory.current_channel = channel;
+            }
+        }
         return;
     }
     DirectoryState::Guild &guild = directory_guild(guild_id);
@@ -469,8 +494,6 @@ void directory_take_voice_state(const json &data)
         }
         g_directory.placement.erase(where);
     }
-    const bool joined = data.contains("channel_id") && data["channel_id"].is_string();
-    const std::string channel = joined ? data["channel_id"].get<std::string>() : std::string();
     if (!channel.empty())
     {
         directory_take_person(guild, user_id, data);
@@ -566,7 +589,7 @@ void send_stream_create(net::WebSocket &ws)
     }
     const json frame = {{"op", 18},
                         {"d",
-                         {{"type", guild.empty() ? "call" : "guild"},
+                         {{"type", stream_create_type(guild)},
                           {"guild_id", guild.empty() ? json(nullptr) : json(guild)},
                           {"channel_id", channel},
                           {"preferred_region", nullptr}}}};
@@ -630,6 +653,7 @@ bool run_session(const std::function<std::string()> &token_fn,
     auto next_beat = Clock::now() + std::chrono::milliseconds(heartbeat_ms / 2);
     auto next_poll = Clock::time_point::max();
     auto next_app_check = Clock::now();
+    bool app_process_here = false;
     bool app_here = false;
     std::string sent_tid;
     std::int64_t last_send = 0;
@@ -791,37 +815,37 @@ bool run_session(const std::function<std::string()> &token_fn,
     for (;;)
     {
         const auto now = Clock::now();
+        const bool was_here = app_here;
         if (now >= next_app_check)
         {
-            const bool was_here = app_here;
             // A yielded app is still running, but it has handed voice and
             // presence over: from this session's point of view it may as well
             // have closed.
-            const bool running = app_running();
-            app_here = running && !g_presence_yielded.load(std::memory_order_relaxed);
-            g_app_alive.store(running, std::memory_order_relaxed);
+            app_process_here = app_running();
+            g_app_alive.store(app_process_here, std::memory_order_relaxed);
             next_app_check = now + std::chrono::seconds(2);
-            g_app_present.store(app_here, std::memory_order_relaxed);
-            g_voice_owner.store(voice_claimed ? VoiceOwner::daemon
-                                : app_here    ? VoiceOwner::app
-                                              : VoiceOwner::nobody,
-                                std::memory_order_relaxed);
-            if (was_here && !app_here && have_pending_rejoin)
+        }
+        app_here = app_process_here && !g_presence_yielded.load(std::memory_order_relaxed);
+        g_app_present.store(app_here, std::memory_order_relaxed);
+        g_voice_owner.store(voice_claimed ? VoiceOwner::daemon
+                            : app_here    ? VoiceOwner::app
+                                          : VoiceOwner::nobody,
+                            std::memory_order_relaxed);
+        if (was_here && !app_here && have_pending_rejoin)
+        {
+            // The app just left, taking its voice session with it: hand the
+            // token this connection was given to the voice engine now.
+            std::function<void(const VoiceRejoin &)> handler;
             {
-                // The app just left, taking its voice session with it: hand the
-                // token this connection was given to the voice engine now.
-                std::function<void(const VoiceRejoin &)> handler;
-                {
-                    std::lock_guard<std::mutex> hold(g_rejoin_mu);
-                    handler = g_rejoin;
-                }
-                if (handler)
-                {
-                    handler(pending_rejoin);
-                    std::printf("[presence] voice rejoined after the app left\n");
-                }
-                have_pending_rejoin = false;
+                std::lock_guard<std::mutex> hold(g_rejoin_mu);
+                handler = g_rejoin;
             }
+            if (handler)
+            {
+                handler(pending_rejoin);
+                std::printf("[presence] voice rejoined after the app left\n");
+            }
+            have_pending_rejoin = false;
         }
         if ((app_here && !stream_wanted() && !directory_wanted()) || token_fn() != token)
         {
@@ -1007,10 +1031,8 @@ bool run_session(const std::function<std::string()> &token_fn,
                         // background audio stays on the app's dead token.
                         const std::string endpoint = d.value("endpoint", "");
                         const std::string token = d.value("token", "");
-                        const std::string guild =
-                            d.contains("guild_id") && d["guild_id"].is_string()
-                                ? d["guild_id"].get<std::string>()
-                                : "";
+                        const std::string guild = text_field(d, "guild_id");
+                        const std::string channel = text_field(d, "channel_id");
                         std::string target_guild;
                         std::string target_channel;
                         {
@@ -1020,13 +1042,15 @@ bool run_session(const std::function<std::string()> &token_fn,
                         }
                         if ((voice_claimed || voice_claim_sent) && !endpoint.empty() &&
                             !token.empty() &&
-                            (guild.empty() || target_guild.empty() || guild == target_guild))
+                            voice_server_matches(target_guild, target_channel, guild, channel))
                         {
                             VoiceRejoin info;
                             info.endpoint = endpoint;
                             info.token = token;
                             info.session_id = gateway_session;
-                            info.server_id = target_guild;
+                            info.server_id =
+                                voice_identify_server_id(target_guild, target_channel);
+                            info.guild_id = target_guild;
                             info.channel_id = target_channel;
                             info.user_id = self_id;
                             std::function<void(const VoiceRejoin &)> handler;
