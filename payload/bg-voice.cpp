@@ -83,6 +83,9 @@ bool g_audio = false;
 std::atomic<int> g_relay{-1};
 std::atomic<int> g_pump{-1}; // PartyDaemon MAIN pump — audible on the home menu / over games
 std::atomic<bool> g_quit{false};
+// The app holds this socket open and writes a byte every ten seconds. When it
+// goes away (closed for a game, or suspended) the daemon owns presence.
+std::atomic<int> g_link{-1};
 hui::ps5::AudioOut *g_audio_dev = nullptr;
 hui::ps5::AudioOut *g_audio_owner = nullptr;
 bool g_fallback_logged = false;
@@ -400,9 +403,6 @@ std::mutex g_token_mu;
 std::string g_token;
 hui::audio::Mixer *g_mixer = nullptr;
 std::atomic<bool> g_audio_started{false};
-// The app holds this socket open and writes a byte every ten seconds. When it
-// goes away (closed for a game, or suspended) the daemon owns presence.
-std::atomic<int> g_link{-1};
 std::atomic<int> g_mic_fd{-1};
 
 // The voice channel the app joined last. Go Live publishes to it when the app
