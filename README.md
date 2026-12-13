@@ -24,7 +24,7 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 - **Go Live from your phone**: the background daemon serves a small control page on the LAN (`http://<PS5-IP>:9192/`) to start and stop your stream, move between voice channels, leave the call and mix it, on every firmware and while a game is running. See [docs/REMOTE.md](docs/REMOTE.md).
 - **Sign in from your phone**: scan the QR code with the Discord mobile app. The token stays on the console.
 - **Built-in unblock**: works around DNS and SNI-based Discord blocking inside the app (split TLS handshake, unfiltered DNS). No proxy and no system changes on the console.
-- **Self-updating**: on launch it checks for a new version, verifies the download with SHA-256 and restarts into the new version.
+- **Self-updating & self-healing**: on launch it verifies OTA bundles (SHA-256, optional Ed25519, ELF/FSELF header checks) with atomic A/B backup & crash-loop rollback, Boot-Crumb Safe Mode, capability circuit breakers, `Health & Recovery` settings, and Ed25519-signed remote firmware compatibility profiles. See [docs/SELF_HEALING.md](docs/SELF_HEALING.md).
 - **Coming back to a call**: if the console suspended PSCord, it rejoins the voice channel when Discord reconnects, and mentions and direct messages raise a system notification.
 - **Community**: every few launches, and from Settings, PSCord offers [Desstann Homebrew](https://discord.gg/wfTch3qUa6).
 

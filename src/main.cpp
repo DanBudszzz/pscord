@@ -11,6 +11,7 @@
 #include "audio/cues.hpp"
 #include "audio/mixer.hpp"
 #include "audio/music.hpp"
+#include "core/boot_guard.hpp"
 #include "core/frame_stats.hpp"
 #include "core/input.hpp"
 #include "core/save_file.hpp"
@@ -24,6 +25,11 @@
 #include "platform/ps5/pad.hpp"
 #include "platform/ps5/system.hpp"
 #include "dc/client.hpp"
+#include "dc/net/http.hpp"
+#include "dc/net/http_server.hpp"
+#include "health/firmware_profile.hpp"
+#include "health/health_service.hpp"
+#include "health/signing_key.hpp"
 #include "i18n/i18n.hpp"
 #include "update/updater.hpp"
 #include "voice/bg_client.hpp"
@@ -33,6 +39,7 @@
 #include <cstring>
 #include <GL/glcorearb.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -53,8 +60,11 @@ namespace
 constexpr const char *kAssets = "/app0/assets";
 // {"invite": "discord.gg/..."}: the community server PSCord invites people to.
 constexpr const char *kInviteConfig = "https://desstannsoftware.com/pscord/config.json";
-// Published by tools/release.sh; every launch installs a newer version first.
-constexpr const char *kUpdateManifest = "https://desstannsoftware.com/update/pscord.json";
+// Published on GitHub Releases; every launch installs a newer signed version first.
+constexpr const char *kUpdateManifest =
+    "https://github.com/DanBudszzz/pscord/releases/latest/download/update.json";
+constexpr const char *kProfileManifest =
+    "https://github.com/DanBudszzz/pscord/releases/latest/download/fw-profiles-v1.json";
 // Settings live in the title's own save area.
 constexpr const char *kDataRoot = "/download0/hui";
 // Development output (the tour's pictures and report, the log). A title's
@@ -167,6 +177,71 @@ int main()
     sys::log("[HUI] entry");
     sys::log("[HUI] storage dir=%d", save::ensure_directory(kDataRoot) ? 1 : 0);
 
+    const std::string version = read_content_version("/app0/sce_sys/param.json");
+    hui::health::BootGuard boot_guard(kDataRoot);
+    std::string prev_backup_version;
+    const bool has_backup = update::Updater::instance().has_backup(&prev_backup_version);
+    const hui::health::BootAction boot_action = boot_guard.begin_boot(version, has_backup);
+    sys::log("[HUI] boot version=%s attempts=%d safe=%d backup=%d",
+             version.empty() ? "unknown" : version.c_str(), boot_guard.state().boot_attempts,
+             boot_action == hui::health::BootAction::enter_safe_mode ? 1 : 0, has_backup ? 1 : 0);
+    if (boot_action == hui::health::BootAction::rollback_pending_update)
+    {
+        std::string rb_err;
+        const bool ok = update::Updater::instance().rollback_now(&rb_err);
+        const std::string bad_ver = boot_guard.state().pending_update_version.empty()
+                                        ? version
+                                        : boot_guard.state().pending_update_version;
+        boot_guard.record_rollback_done(bad_ver, ok ? "auto_rollback_crash_loop"
+                                                    : ("rollback_failed:" + rb_err));
+        sys::log("[HUI] auto-rollback ok=%d bad=%s err=%s -> restarting", ok ? 1 : 0,
+                 bad_ver.c_str(), rb_err.c_str());
+        sys::restart();
+    }
+    const bool safe_mode = (boot_action == hui::health::BootAction::enter_safe_mode);
+    auto &health = hui::health::HealthService::instance();
+    health.configure(kDataRoot, kDevRoot, &boot_guard);
+    health.set_backup_state(has_backup, prev_backup_version);
+    std::atomic<bool> restart_requested{false};
+    health.set_callbacks(
+        [&restart_requested]() { restart_requested.store(true); },
+        [](std::string *err) { return update::Updater::instance().rollback_now(err); },
+        [&health]()
+        {
+            if (health.safe_mode())
+                return;
+            std::thread(
+                [&health]()
+                {
+                    std::string status;
+                    const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
+                    health.set_daemon_up(up);
+                    if (up)
+                    {
+                        const std::string caps = voice::bg::fetch_caps();
+                        if (!caps.empty())
+                            health.update_daemon_caps_json(caps);
+                    }
+                })
+                .detach();
+        });
+    hui::health::ProfileBundle cached_profile = hui::health::default_firmware_profile();
+    if (hui::health::load_cached_profile(kDataRoot, hui::health::kMaintainerEd25519PubKey,
+                                         &cached_profile))
+    {
+        health.set_profile_seq(cached_profile.seq);
+        sys::log("[HUI] loaded cached firmware profile seq=%llu",
+                 static_cast<unsigned long long>(cached_profile.seq));
+    }
+    else
+    {
+        health.set_profile_seq(cached_profile.seq);
+    }
+    const std::uint64_t cached_profile_seq = cached_profile.seq;
+    const std::string host_ip = dc::net::local_ipv4();
+    if (!host_ip.empty())
+        health.set_remote_url("http://" + host_ip + ":9192/");
+
     // The display opens at the saved resolution (1080p if that fails).
     const Settings saved = app::Shell::load_settings(kDataRoot);
     int resolution = ps5::Display::supports_display_modes() ? saved.resolution : 0;
@@ -217,19 +292,50 @@ int main()
     // made people barely audible.
     mixer.set_stream_follows_music(0, false);
     voice::Engine::instance().set_output(&call_audio);
-    voice::bg::start_relay(&call_audio);
-    // Start the daemon now, not only when a call begins: it is also what
-    // reports the running game once the console closes PSCord to start a
-    // game. Without elfldr this fails harmlessly and presence stays in-app.
-    voice::bg::start_presence_link();
-    std::thread(
-        []
-        {
-            std::string status;
-            const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
-            sys::log("[HUI] background daemon %s (%s)", up ? "up" : "unavailable", status.c_str());
-        })
-        .detach();
+    if (!safe_mode)
+    {
+        voice::bg::start_relay(&call_audio);
+        // Start the daemon now, not only when a call begins: it is also what
+        // reports the running game once the console closes PSCord to start a
+        // game. Without elfldr this fails harmlessly and presence stays in-app.
+        voice::bg::start_presence_link();
+        std::thread(
+            [&health, cached_profile_seq]()
+            {
+                std::string status;
+                const bool up = voice::bg::ensure_daemon(voice::bg::kElfAppPath, &status);
+                sys::log("[HUI] background daemon %s (%s)", up ? "up" : "unavailable",
+                         status.c_str());
+                health.set_daemon_up(up);
+                if (up)
+                {
+                    if (cached_profile_seq > 1)
+                    {
+                        std::string pjson;
+                        std::string psig;
+                        if (save::read_file(std::string(kDataRoot) + "/fw-profiles.json", &pjson,
+                                            512u << 10) &&
+                            save::read_file(std::string(kDataRoot) + "/fw-profiles.json.sig", &psig,
+                                            1024))
+                        {
+                            while (!psig.empty() && (psig.back() == '\n' || psig.back() == '\r' ||
+                                                     psig.back() == ' '))
+                                psig.pop_back();
+                            (void)voice::bg::push_signed_profile(pjson, psig);
+                        }
+                    }
+                    const std::string caps = voice::bg::fetch_caps();
+                    if (!caps.empty())
+                        health.update_daemon_caps_json(caps);
+                }
+            })
+            .detach();
+        voice::bg::start_watchdog(voice::bg::kElfAppPath);
+    }
+    else
+    {
+        sys::log("[HUI] Safe Mode active: background daemon and updates paused");
+    }
     ps5::AudioOut audio_out;
     audio_out.start(mixer);
     audio::SoundBank sounds;
@@ -239,7 +345,6 @@ int main()
         sys::log("[HUI] sound rejected %s", error.c_str());
 
     app::Shell shell(fonts, catalog, kDataRoot, renderer.glass_texture());
-    const std::string version = read_content_version("/app0/sce_sys/param.json");
     shell.set_version(version);
     dc_report_missing_imports();
     dc::Client::instance().set_invite_source(kInviteConfig, "/data/ps5discord/invite-launches.txt");
@@ -249,7 +354,57 @@ int main()
     dc::Client::instance().start_web(8090);
     dc::Client::instance().set_stream_screen(shell.settings().stream_screen);
     dc::Client::instance().set_stream_quality(shell.settings().stream_preset);
-    update::Updater::instance().start(version, kUpdateManifest, "/data/ps5discord/update");
+    update::Updater::instance().set_boot_guard(&boot_guard);
+    if (!safe_mode)
+    {
+        const std::string update_work = std::string(kDataRoot) + "/update";
+        update::Updater::instance().start(version, kUpdateManifest, update_work);
+        std::thread(
+            [&health, cached_profile_seq, update_work]()
+            {
+                save::ensure_directory(update_work);
+                const std::string json_dl = update_work + "/fw-profiles-v1.json";
+                const std::string sig_dl = update_work + "/fw-profiles-v1.json.sig";
+                const dc::net::Response jr = dc::net::download(kProfileManifest, json_dl);
+                const dc::net::Response sr =
+                    dc::net::download(std::string(kProfileManifest) + ".sig", sig_dl);
+                std::string json_bytes;
+                std::string sig_bytes;
+                if (jr.status >= 200 && jr.status < 300 && sr.status >= 200 && sr.status < 300 &&
+                    save::read_file(json_dl, &json_bytes, 512u << 10) &&
+                    save::read_file(sig_dl, &sig_bytes, 1024))
+                {
+                    while (!sig_bytes.empty() &&
+                           (sig_bytes.back() == '\n' || sig_bytes.back() == '\r' ||
+                            sig_bytes.back() == ' '))
+                        sig_bytes.pop_back();
+                    hui::health::ProfileBundle loaded;
+                    const auto vr = hui::health::load_signed_profile(
+                        json_bytes, sig_bytes, hui::health::kMaintainerEd25519PubKey,
+                        cached_profile_seq > 0 ? cached_profile_seq : 1, &loaded);
+                    if (vr.ok)
+                    {
+                        (void)hui::health::save_cached_profile(kDataRoot, json_bytes, sig_bytes);
+                        health.set_profile_seq(loaded.seq);
+                        if (voice::bg::push_signed_profile(json_bytes, sig_bytes))
+                        {
+                            const std::string caps = voice::bg::fetch_caps();
+                            if (!caps.empty())
+                                health.update_daemon_caps_json(caps);
+                        }
+                        sys::log("[HUI] updated signed firmware profile seq=%llu",
+                                 static_cast<unsigned long long>(loaded.seq));
+                    }
+                    else
+                    {
+                        sys::log("[HUI] rejected remote firmware profile: %s", vr.error.c_str());
+                    }
+                }
+                std::remove(json_dl.c_str());
+                std::remove(sig_dl.c_str());
+            })
+            .detach();
+    }
     sys::log("[HUI] version %s designs=%zu", version.empty() ? "unknown" : version.c_str(),
              shell.concept_count());
 
@@ -291,6 +446,8 @@ int main()
     };
     poll_request();
     double collect_wait = -1.0; // seconds a finished tour has waited to be collected
+    bool healthy_marked = false;
+    bool remote_url_refreshed = false;
 
     std::int64_t previous = sys::monotonic_us();
     std::uint64_t frames = 0;
@@ -430,7 +587,22 @@ int main()
         }
         if (collect_wait >= 0.0)
             collect_wait += static_cast<double>(frame_ms) / 1000.0;
-        if (update::Updater::instance().take_restart())
+        if (!remote_url_refreshed && frames >= 900)
+        {
+            remote_url_refreshed = true;
+            const std::string ip = dc::net::local_ipv4();
+            if (!ip.empty())
+                health.set_remote_url("http://" + ip + ":9192/");
+        }
+        if (!safe_mode && !healthy_marked && frames >= 900)
+        {
+            healthy_marked = true;
+            boot_guard.mark_healthy(version);
+            update::Updater::instance().prune_backups();
+            health.set_backup_state(false, {});
+            sys::log("[HUI] stability window reached; boot marked healthy");
+        }
+        if (update::Updater::instance().take_restart() || restart_requested.exchange(false))
         {
             pad.close();
             sys::restart();

@@ -24,6 +24,9 @@ namespace gamebase
 namespace
 {
 
+HealthProvider g_health_provider = nullptr;
+RecoverHandler g_recover_handler = nullptr;
+
 std::string lower(std::string text)
 {
     for (char &c : text)
@@ -54,8 +57,9 @@ const char *state_name(dc::stream::Phase phase)
 std::string json_text(const std::string &text)
 {
     std::string out;
-    for (const char c : text)
+    for (const char raw : text)
     {
+        const unsigned char c = static_cast<unsigned char>(raw);
         switch (c)
         {
         case '"':
@@ -70,7 +74,17 @@ std::string json_text(const std::string &text)
             out += ' ';
             break;
         default:
-            out.push_back(c);
+            if (c < 0x20)
+            {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            }
+            else
+            {
+                out.push_back(raw);
+            }
+            break;
         }
     }
     return out;
@@ -239,17 +253,31 @@ std::string call_json()
 void send_response(int fd, int code, const std::string &body,
                    const char *content_type = "application/json")
 {
-    const char *reason = code == 200 ? "OK" : code == 403 ? "Forbidden" : "Not Found";
-    char head[320];
-    const int n = std::snprintf(head, sizeof(head),
-                                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
-                                "Content-Length: %zu\r\nConnection: close\r\n"
-                                "Cache-Control: no-store\r\n\r\n",
-                                code, reason, content_type, body.size());
-    if (n > 0)
+    const char *reason = code == 200   ? "OK"
+                         : code == 400 ? "Bad Request"
+                         : code == 403 ? "Forbidden"
+                         : code == 409 ? "Conflict"
+                                       : "Not Found";
+    const bool is_html = std::string(content_type).find("text/html") != std::string::npos;
+    std::string head = "HTTP/1.1 " + std::to_string(code) + " " + reason +
+                       "\r\nContent-Type: " + content_type +
+                       "\r\nContent-Length: " + std::to_string(body.size()) +
+                       "\r\nConnection: close"
+                       "\r\nCache-Control: no-store"
+                       "\r\nX-Content-Type-Options: nosniff"
+                       "\r\nX-Frame-Options: DENY"
+                       "\r\nReferrer-Policy: no-referrer";
+    if (is_html)
     {
-        ::send(fd, head, size_t(n), 0);
+        head += "\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:";
     }
+    else
+    {
+        head += "\r\nContent-Security-Policy: default-src 'none'";
+    }
+    head += "\r\n\r\n";
+    ::send(fd, head.data(), head.size(), 0);
     if (!body.empty())
     {
         ::send(fd, body.data(), body.size(), 0);
@@ -280,6 +308,8 @@ std::string read_headers(int fd)
 
 std::string header_value(const std::string &headers, const char *name);
 
+std::string host_part(std::string host);
+
 bool same_origin(const std::string &headers)
 {
     const std::string origin = header_value(headers, "origin");
@@ -287,8 +317,8 @@ bool same_origin(const std::string &headers)
     {
         return true; // same-origin fetches and non-browser clients omit it
     }
-    return origin.find("127.0.0.1:9191") != std::string::npos ||
-           origin.find("localhost:9191") != std::string::npos;
+    const std::string hp = host_part(origin);
+    return hp == "127.0.0.1:9191" || hp == "localhost:9191";
 }
 
 int query_int(const std::string &path, const char *name)
@@ -660,6 +690,14 @@ bool api_route(const std::string &path, bool post, int &code, std::string &body)
         body = status_json();
         return true;
     }
+    if (!post && (path == "/api/health" || path.rfind("/api/health?", 0) == 0))
+    {
+        code = 200;
+        body = g_health_provider
+                   ? g_health_provider()
+                   : "{\"ok\":true,\"backup_available\":false,\"caps\":{\"features\":{}}}";
+        return true;
+    }
     return false;
 }
 
@@ -736,6 +774,9 @@ h2{font-size:13px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .seg.on{color:#dfe4ff;background:#1d2440;border-color:#4553c9}
 .hint{font-size:11px;color:var(--faint);margin-top:9px;line-height:1.5}
+.banner{padding:10px 12px;border-radius:12px;background:#261d0f;border:1px solid #6b4e1b;
+  color:#f6d98c;font-size:12px;line-height:1.4;display:none}
+.banner.show{display:block}
 
 /* voice */
 .self{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:14px}
@@ -822,6 +863,7 @@ footer.err{color:#ff9aa7}
     </div>
     <div class="links"><span id="dot" class="dot"></span><span id="linkText">Connecting</span></div>
   </header>
+  <div id="healthBanner" class="banner" role="status" aria-live="polite"></div>
 
   <section class="card" aria-labelledby="liveTitle">
     <div class="live-head">
@@ -1337,13 +1379,43 @@ function pollNow(){
 
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollNow();});
 window.addEventListener('online',pollNow);
+async function pollHealth(){
+  try{
+    const r=await fetch('api/health',{cache:'no-store'});
+    if(!r.ok)return;
+    const h=await r.json();
+    const feats=(h.caps&&h.caps.features)||{};
+    const notes=[];
+    for(const [k,v] of Object.entries(feats)){
+      if(k==='gamebase_card')continue;
+      if(v&&(v.state==='tripped'||v.state==='unsupported'||v.state==='degraded')&&v.reason){
+        notes.push(v.reason);
+      }
+    }
+    const b=$('healthBanner');
+    if(notes.length){b.textContent=notes[0];b.classList.add('show');}
+    else{b.textContent='';b.classList.remove('show');}
+  }catch(e){}
+}
 poll();
+pollHealth();
+setInterval(pollHealth,10000);
 </script>
 </body>
 </html>
 )PSCORD_HTML";
 
 } // namespace
+
+void set_health_provider(HealthProvider provider)
+{
+    g_health_provider = provider;
+}
+
+void set_recover_handler(RecoverHandler handler)
+{
+    g_recover_handler = handler;
+}
 
 bool handle_http(int fd, const std::string &raw)
 {
@@ -1418,6 +1490,31 @@ bool handle_web(int fd, const std::string &raw)
     if (!post && (path == "/" || path == "/index.html"))
     {
         send_response(fd, 200, kRemotePage, "text/html; charset=utf-8");
+        return true;
+    }
+    if (post && path.rfind("/api/recover", 0) == 0)
+    {
+        const std::string origin = header_value(headers, "origin");
+        if (origin.empty() || query_text(path, "confirm") != "rollback")
+        {
+            send_response(fd, 403, "{\"ok\":false,\"error\":\"confirmation required\"}");
+            return true;
+        }
+        if (dc::presence::voice_app_owns_call())
+        {
+            send_response(fd, 409, "{\"ok\":false,\"error\":\"close app before rollback\"}");
+            return true;
+        }
+        std::string err;
+        if (g_recover_handler && g_recover_handler(&err))
+        {
+            send_response(fd, 200, "{\"ok\":true,\"rolled_back\":true}");
+            return true;
+        }
+        send_response(fd, 409,
+                      "{\"ok\":false,\"error\":\"" +
+                          json_text(err.empty() ? std::string("rollback_unavailable") : err) +
+                          "\"}");
         return true;
     }
     int code = 0;

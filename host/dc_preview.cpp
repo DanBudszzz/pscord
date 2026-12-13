@@ -496,7 +496,13 @@ Updater &Updater::instance()
 }
 
 Updater::~Updater() = default;
+void Updater::set_boot_guard(hui::health::BootGuard *)
+{
+}
 void Updater::retry()
+{
+}
+void Updater::dismiss()
 {
 }
 
@@ -514,6 +520,20 @@ Status Updater::status() const
 bool Updater::blocking() const
 {
     return std::getenv("PREVIEW_UPDATE") != nullptr;
+}
+
+bool Updater::has_backup(std::string *) const
+{
+    return false;
+}
+
+bool Updater::rollback_now(std::string *)
+{
+    return false;
+}
+
+void Updater::prune_backups()
+{
 }
 
 } // namespace update

@@ -33,6 +33,12 @@ flags=(-std=c++20 -O2 -Wall -Wextra -fexceptions -frtti
 
 sources=(
     "$root/payload/bg-voice.cpp"
+    "$root/src/core/save_file.cpp"
+    "$root/src/health/capabilities.cpp"
+    "$root/src/health/crypto_verify.cpp"
+    "$root/src/health/firmware_profile.cpp"
+    "$root/src/health/sig_scan.c"
+    "$root/src/update/bundle_installer.cpp"
     "$root/src/voice/autostart.cpp"
     "$root/src/voice/engine.cpp"
     "$root/src/voice/mic.cpp"

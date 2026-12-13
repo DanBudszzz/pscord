@@ -8,6 +8,7 @@
 #include "concepts/discord_ui.hpp"
 #include "dc/client.hpp"
 #include "core/version.hpp"
+#include "health/health_service.hpp"
 #include "i18n/i18n.hpp"
 #include "update/updater.hpp"
 #include "voice/bg_client.hpp"
@@ -458,11 +459,18 @@ class Discord final : public app::Concept
         update::Updater &updater = update::Updater::instance();
         if (updater.blocking())
         {
-            if (updater.status().phase == update::Phase::failed &&
-                input.is_pressed(Action::confirm))
+            if (updater.status().phase == update::Phase::failed)
             {
-                updater.retry();
-                feedback.play(audio::Cue::select);
+                if (input.is_pressed(Action::confirm))
+                {
+                    updater.retry();
+                    feedback.play(audio::Cue::select);
+                }
+                else if (input.is_pressed(Action::back))
+                {
+                    updater.dismiss();
+                    feedback.play(audio::Cue::back);
+                }
             }
             return;
         }
@@ -470,6 +478,22 @@ class Discord final : public app::Concept
         if (composing_)
         {
             update_compose(input, dt, feedback);
+            return;
+        }
+        if (settings_open_)
+        {
+            update_settings(input, feedback);
+            return;
+        }
+        if (input.is_pressed(Action::menu))
+        {
+            settings_open_ = true;
+            settings_section_ = (snap_.state != dc::State::ready ||
+                                 hui::health::HealthService::instance().safe_mode())
+                                    ? static_cast<int>(Section::health)
+                                    : 0;
+            settings_content_ = false;
+            feedback.play(audio::Cue::modal_open);
             return;
         }
         if (snap_.state == dc::State::connecting || snap_.state == dc::State::failed ||
@@ -498,19 +522,6 @@ class Discord final : public app::Concept
         if (confirm_logout_)
         {
             update_logout(input, feedback);
-            return;
-        }
-        if (settings_open_)
-        {
-            update_settings(input, feedback);
-            return;
-        }
-        if (input.is_pressed(Action::menu))
-        {
-            settings_open_ = true;
-            settings_section_ = 0;
-            settings_content_ = false;
-            feedback.play(audio::Cue::modal_open);
             return;
         }
         if (snap_.incoming_call.ringing && snap_.voice_channel_id.empty())
@@ -596,9 +607,11 @@ class Discord final : public app::Concept
             draw_app(list);
         else
             draw_loading(list);
+        if (hui::health::HealthService::instance().safe_mode() && !settings_open_)
+            draw_safe_mode_banner(list);
         if (composing_)
             draw_compose(frame.overlay);
-        if (settings_open_ && snap_.state == dc::State::ready)
+        if (settings_open_)
             draw_settings(frame.overlay);
         if (confirm_logout_ && snap_.state == dc::State::ready)
             draw_logout(frame.overlay);
@@ -867,8 +880,8 @@ class Discord final : public app::Concept
         }
         else
         {
-            ui::text(over, fonts.regular, T("Leave current call to answer"),
-                     card.x + card.w - 18, card.y + 92, 17, palette::muted, gfx::Align::right);
+            ui::text(over, fonts.regular, T("Leave current call to answer"), card.x + card.w - 18,
+                     card.y + 92, 17, palette::muted, gfx::Align::right);
         }
     }
 
@@ -1400,7 +1413,6 @@ class Discord final : public app::Concept
             break;
         case update::Phase::failed:
             title = T(status.error.c_str());
-            detail = T("Press X to try again");
             break;
         default:
             break;
@@ -1414,9 +1426,38 @@ class Discord final : public app::Concept
         }
         if (!detail.empty())
             ui::text(over, fonts.regular, detail, 960, 640, 24, palette::muted, gfx::Align::center);
+        if (status.phase == update::Phase::failed)
+        {
+            const ui::Hint hints[] = {
+                {ui::button_for(Action::confirm, context_.settings.swap_confirm), T("Retry")},
+                {ui::button_for(Action::back, context_.settings.swap_confirm),
+                 T("Continue Without Updating")},
+            };
+            ui::HintLayout hint_layout;
+            hint_layout.size = 30;
+            hint_layout.text_size = 20;
+            hint_layout.cy = 720;
+            hint_layout.item_gap = 36;
+            ui::GlyphStyle style = ui::GlyphStyle::dark();
+            style.label = palette::muted;
+            const float hints_w = ui::measure_hints(fonts, hints, 2, hint_layout);
+            ui::draw_hints(over, fonts, style, hints, 2, 960 - hints_w * 0.5f, false, hint_layout);
+        }
         if (!status.notes.empty() && status.phase != update::Phase::failed)
             ui::text(over, fonts.regular, status.notes, 960, 700, 22, palette::normal,
                      gfx::Align::center);
+    }
+
+    void draw_safe_mode_banner(gfx::DrawList &list) const
+    {
+        const auto &fonts = context_.fonts;
+        const Rect box = snap_.state == dc::State::ready
+                             ? Rect{layout::chat_x + 24, layout::header_h + 10, 650, 36}
+                             : Rect{960 - 325, 28, 650, 36};
+        list.bordered_rect(box, 10, Color::rgb(0x2a2010, 0.94f), 1.5f, palette::idle);
+        ui::text(list, fonts.semibold,
+                 T("SAFE MODE — Background services paused (Options -> Health)"),
+                 box.x + box.w * 0.5f, box.y + 24, 18, palette::idle, gfx::Align::center);
     }
 
     // ---- settings -------------------------------------------------------------
@@ -1426,6 +1467,7 @@ class Discord final : public app::Concept
         account,
         sound,
         streaming,
+        health,
         about,
         logout,
         count
@@ -1433,8 +1475,8 @@ class Discord final : public app::Concept
 
     static const char *section_name(Section section)
     {
-        constexpr const char *kNames[] = {"My Account", "Sound & Controls", "Streaming", "About",
-                                          "Log Out"};
+        constexpr const char *kNames[] = {
+            "My Account", "Sound & Controls", "Streaming", "Health & Recovery", "About", "Log Out"};
         return T(kNames[static_cast<int>(section)]);
     }
 
@@ -1444,6 +1486,8 @@ class Discord final : public app::Concept
             return 4;
         if (section == Section::streaming)
             return 2;
+        if (section == Section::health)
+            return 4;
         if (section == Section::about)
             return 2;
         return 0;
@@ -1484,6 +1528,71 @@ class Discord final : public app::Concept
         feedback.play(audio::Cue::toggle);
     }
 
+    void trigger_health_action(int row, app::Feedback &feedback)
+    {
+        auto &svc = hui::health::HealthService::instance();
+        const auto snap = svc.snapshot();
+        if (row == 0)
+        {
+            svc.retry_paused_features();
+            health_note_ = T("Probing paused background features...");
+            feedback.play(audio::Cue::select);
+            return;
+        }
+        if (row == 1)
+        {
+            std::string path;
+            if (svc.export_health_report(&path))
+            {
+                health_note_ = T("Health report exported: ") + path;
+                feedback.play(audio::Cue::select);
+            }
+            else
+            {
+                health_note_ = T("Could not write health report.");
+                feedback.play(audio::Cue::error);
+            }
+            return;
+        }
+        if (row == 2)
+        {
+            if (!snap.boot.safe_mode)
+            {
+                feedback.play(audio::Cue::error);
+                return;
+            }
+            feedback.play(audio::Cue::select);
+            svc.exit_safe_mode_and_restart();
+            return;
+        }
+        if (row == 3)
+        {
+            if (!snap.backup_available)
+            {
+                feedback.play(audio::Cue::error);
+                return;
+            }
+            if (!confirm_rollback_)
+            {
+                confirm_rollback_ = true;
+                health_note_ = T("Press Confirm again to restore the previous build and restart.");
+                feedback.play(audio::Cue::focus);
+                return;
+            }
+            confirm_rollback_ = false;
+            std::string err;
+            if (!svc.rollback_and_restart(&err))
+            {
+                health_note_ = T("Rollback failed: ") + (err.empty() ? T("unknown error") : err);
+                feedback.play(audio::Cue::error);
+            }
+            else
+            {
+                feedback.play(audio::Cue::select);
+            }
+        }
+    }
+
     void update_settings(const InputFrame &input, app::Feedback &feedback)
     {
         const Section section = static_cast<Section>(settings_section_);
@@ -1495,10 +1604,13 @@ class Discord final : public app::Concept
             {
                 settings_section_ =
                     (settings_section_ + (input.nav == Direction::down ? 1 : count - 1)) % count;
+                confirm_rollback_ = false;
+                health_note_.clear();
                 feedback.play(audio::Cue::focus);
             }
             else if (input.is_pressed(Action::back) || input.is_pressed(Action::menu))
             {
+                confirm_rollback_ = false;
                 settings_open_ = false;
                 feedback.play(audio::Cue::modal_close);
             }
@@ -1506,14 +1618,22 @@ class Discord final : public app::Concept
             {
                 if (section == Section::logout && input.is_pressed(Action::confirm))
                 {
-                    confirm_logout_ = true;
-                    logout_focus_ = 0;
-                    feedback.play(audio::Cue::open);
+                    if (snap_.state == dc::State::ready)
+                    {
+                        confirm_logout_ = true;
+                        logout_focus_ = 0;
+                        feedback.play(audio::Cue::open);
+                    }
+                    else
+                    {
+                        feedback.play(audio::Cue::error);
+                    }
                 }
                 else if (rows > 0)
                 {
                     settings_content_ = true;
                     settings_row_ = 0;
+                    confirm_rollback_ = false;
                     feedback.play(audio::Cue::select);
                 }
             }
@@ -1523,10 +1643,12 @@ class Discord final : public app::Concept
         if (input.nav == Direction::up || input.nav == Direction::down)
         {
             settings_row_ = (settings_row_ + (input.nav == Direction::down ? 1 : rows - 1)) % rows;
+            confirm_rollback_ = false;
             feedback.play(audio::Cue::focus);
         }
         else if (input.is_pressed(Action::menu))
         {
+            confirm_rollback_ = false;
             settings_open_ = false;
             feedback.play(audio::Cue::modal_close);
         }
@@ -1534,6 +1656,7 @@ class Discord final : public app::Concept
                  (input.nav == Direction::left && section != Section::streaming &&
                   (section != Section::sound || settings_row_ != 0)))
         {
+            confirm_rollback_ = false;
             settings_content_ = false;
             feedback.play(audio::Cue::back);
         }
@@ -1546,6 +1669,11 @@ class Discord final : public app::Concept
                     dc::Client::instance().show_community_invite();
                     feedback.play(audio::Cue::select);
                 }
+                return;
+            }
+            if (section == Section::health)
+            {
+                trigger_health_action(settings_row_, feedback);
                 return;
             }
             change_setting(settings_row_, 0, feedback);
@@ -1579,8 +1707,8 @@ class Discord final : public app::Concept
         over.rounded_rect({0, 0, 620, 1080}, 0, palette::sidebar);
 
         // The section list, right-aligned in the sidebar like the desktop client.
-        const float nav_x = 380;
-        const float nav_w = 220;
+        const float nav_x = 340;
+        const float nav_w = 260;
         float y = 120;
         Rect focused{};
         const auto group = [&](const char *title)
@@ -1608,6 +1736,7 @@ class Discord final : public app::Concept
         group("APP SETTINGS");
         item(Section::sound);
         item(Section::streaming);
+        item(Section::health);
         item(Section::about);
         over.line(nav_x + 10, y + 4, nav_x + nav_w - 10, y + 4, 2, palette::divider);
         y += 20;
@@ -1616,8 +1745,8 @@ class Discord final : public app::Concept
             draw_focus_ring(over, focused, 6);
 
         const ui::Hint hints[] = {
-            {ui::Button::cross, T("Select")},
-            {ui::Button::circle, T("Back")},
+            {ui::button_for(Action::confirm, settings.swap_confirm), T("Select")},
+            {ui::button_for(Action::back, settings.swap_confirm), T("Back")},
             {ui::Button::options, T("Close")},
         };
         ui::HintLayout hint_layout;
@@ -1637,21 +1766,22 @@ class Discord final : public app::Concept
         {
         case Section::account:
         {
+            const std::string account_name = snap_.me.empty() ? T("Not signed in") : snap_.me;
             const Rect card{x, y, w, 300};
             over.rounded_rect(card, 12, palette::rail);
             over.rounded_rect({card.x, card.y, card.w, 110}, 12, palette::blurple);
             over.rounded_rect({card.x, card.y + 98, card.w, 12}, 0, palette::rail);
             over.circle(card.x + 90, card.y + 120, 62, palette::rail);
             draw_avatar(over, snap_.me_avatar, card.x + 90, card.y + 120, 54, snap_.me_id,
-                        snap_.me);
-            label(over, fonts.semibold, snap_.me, card.x + 170, card.y + 158, 28, palette::header,
-                  w - 200);
+                        account_name);
+            label(over, fonts.semibold, account_name, card.x + 170, card.y + 158, 28,
+                  palette::header, w - 200);
             const Rect field{card.x + 24, card.y + 196, card.w - 48, 80};
             over.rounded_rect(field, 8, palette::sidebar);
             ui::text(over, fonts.semibold, T("USERNAME"), field.x + 20, field.y + 30, 15,
                      palette::muted);
-            label(over, fonts.regular, snap_.me, field.x + 20, field.y + 62, 22, palette::header,
-                  field.w - 40);
+            label(over, fonts.regular, account_name, field.x + 20, field.y + 62, 22,
+                  palette::header, field.w - 40);
             break;
         }
         case Section::sound:
@@ -1719,6 +1849,148 @@ class Discord final : public app::Concept
             if (settings_content_ && settings_row_ == 1)
                 draw_focus_ring(over, {quality.x - 8, quality.y + 4, quality.w + 16, quality.h - 8},
                                 8);
+            const auto health = hui::health::HealthService::instance().snapshot();
+            const std::string remote_hint =
+                health.remote_url.empty()
+                    ? T("Phone Remote listens on port 9192 when the daemon is running.")
+                    : (T("Phone Remote: ") + health.remote_url +
+                       T(" (see Health & Recovery for QR)"));
+            ui::text(over, fonts.regular, remote_hint, x + 4, y + 196, 18, palette::muted);
+            break;
+        }
+        case Section::health:
+        {
+            const auto health = hui::health::HealthService::instance().snapshot();
+            const Rect summary{x, y, w, 124};
+            over.rounded_rect(summary, 12, palette::sidebar);
+            const bool sm = health.boot.safe_mode;
+            const Rect pill{summary.x + 20, summary.y + 18, 152, 32};
+            over.rounded_rect(
+                pill, 8, sm ? palette::idle.with_alpha(0.2f) : palette::green.with_alpha(0.2f));
+            ui::text(over, fonts.semibold, sm ? T("SAFE MODE") : T("HEALTHY"),
+                     pill.x + pill.w * 0.5f, pill.y + 22, 16, sm ? palette::idle : palette::green,
+                     gfx::Align::center);
+            char meta[160];
+            std::snprintf(meta, sizeof(meta), "App %s · FW 0x%04x · Profile #%llu",
+                          version_.empty() ? "-" : version_.c_str(),
+                          static_cast<unsigned>((health.fw_raw >> 16) & 0xffffu),
+                          static_cast<unsigned long long>(health.profile_seq));
+            ui::text(over, fonts.semibold, meta, pill.x + pill.w + 16, summary.y + 40, 20,
+                     palette::header);
+            std::string subline;
+            if (!health.boot.last_rollback_reason.empty())
+                subline =
+                    T("Last recovery: rolled back (") + health.boot.last_rollback_reason + ")";
+            else if (sm)
+                subline = T("Background daemon & OTA updates paused after repeated crash exits.");
+            else if (!health.avcap_hash.empty())
+                subline = T("Capture module verified: ") + health.avcap_hash;
+            else
+                subline = health.daemon_up ? T("Background daemon online.")
+                                           : T("Running in foreground voice mode.");
+            label(over, fonts.regular, subline, summary.x + 20, summary.y + 84, 18, palette::muted,
+                  summary.w - 40);
+
+            const float card_w = (w - 16) * 0.5f;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(hui::health::Feature::count); ++i)
+            {
+                const auto f = static_cast<hui::health::Feature>(i);
+                const auto &st = health.features[i];
+                const int col = static_cast<int>(i % 2);
+                const int r = static_cast<int>(i / 2);
+                const Rect fc{x + static_cast<float>(col) * (card_w + 16),
+                              y + 138 + static_cast<float>(r) * 66, card_w, 56};
+                over.rounded_rect(fc, 10, palette::sidebar);
+                const Color tone = st.state == hui::health::FeatureState::available ? palette::green
+                                   : st.state == hui::health::FeatureState::degraded ? palette::idle
+                                   : st.state == hui::health::FeatureState::tripped
+                                       ? palette::red
+                                       : palette::muted;
+                label(over, fonts.semibold, hui::health::feature_label(f), fc.x + 14, fc.y + 24, 18,
+                      palette::header, fc.w - 130);
+                ui::text(over, fonts.semibold, hui::health::state_name(st.state), fc.x + fc.w - 14,
+                         fc.y + 24, 16, tone, gfx::Align::right);
+                const std::string detail = st.reason.empty() ? T("No issues reported") : st.reason;
+                label(over, fonts.regular, detail, fc.x + 14, fc.y + 46, 15, palette::muted,
+                      fc.w - 28);
+            }
+
+            const std::string rb_title =
+                confirm_rollback_ ? T("Confirm roll back to ") + (health.backup_version.empty()
+                                                                      ? T("previous build")
+                                                                      : health.backup_version)
+                                  : T("Roll back previous version");
+            const std::string rb_sub =
+                !health.backup_available
+                    ? T("No previous update backup on disk")
+                    : (confirm_rollback_ ? T("Press Confirm again to restore backup and restart")
+                                         : (T("Restore ") + health.backup_version));
+            struct ActionRow
+            {
+                std::string title;
+                std::string sub;
+                bool enabled;
+                bool danger;
+            };
+            const ActionRow rows[] = {
+                {T("Retry paused features"), T("Reset circuit breakers and re-probe daemon"), true,
+                 false},
+                {T("Export health report"),
+                 health.last_export_path.empty() ? T("Write redacted JSON to app storage")
+                                                 : (T("Saved: ") + health.last_export_path),
+                 true, false},
+                {T("Exit Safe Mode & restart"),
+                 sm ? T("Clear Safe Mode and restart normally")
+                    : T("Active only while in Safe Mode"),
+                 sm, false},
+                {rb_title, rb_sub, health.backup_available, confirm_rollback_},
+            };
+            float ay = y + 354;
+            for (int i = 0; i < 4; ++i)
+            {
+                const Rect row{x, ay, w, 58};
+                over.rounded_rect(
+                    row, 10, rows[i].danger ? palette::red.with_alpha(0.18f) : palette::sidebar);
+                const Color ink = !rows[i].enabled ? palette::faint
+                                  : rows[i].danger ? palette::red
+                                                   : palette::header;
+                ui::text(over, fonts.semibold, rows[i].title, row.x + 16, row.y + 25, 20, ink);
+                label(over, fonts.regular, rows[i].sub, row.x + 16, row.y + 48, 16, palette::muted,
+                      row.w - 32);
+                if (settings_content_ && settings_row_ == i)
+                    draw_focus_ring(over, row, 10);
+                ay += 68;
+            }
+            if (!health_note_.empty())
+                label(over, fonts.regular, health_note_, x, ay + 12, 18, palette::idle, w);
+
+            const Rect qr_card{1480, y, 344, 410};
+            over.rounded_rect(qr_card, 12, palette::sidebar);
+            ui::text(over, fonts.semibold, T("Phone Remote"), qr_card.x + 24, qr_card.y + 38, 22,
+                     palette::header);
+            if (!health.remote_url.empty())
+            {
+                if (remote_qr_url_ != health.remote_url)
+                {
+                    remote_qr_url_ = health.remote_url;
+                    remote_qr_ = encode_qr(remote_qr_url_, remote_qr_size_);
+                }
+                if (remote_qr_size_ > 0)
+                    draw_qr(over, remote_qr_, remote_qr_size_,
+                            {qr_card.x + 42, qr_card.y + 62, 260, 260}, 16);
+                ui::text(over, fonts.semibold, health.remote_url, qr_card.x + qr_card.w * 0.5f,
+                         qr_card.y + 356, 20, palette::blurple, gfx::Align::center);
+                ui::text(over, fonts.regular, T("Scan on Wi-Fi to control Go Live"),
+                         qr_card.x + qr_card.w * 0.5f, qr_card.y + 386, 16, palette::muted,
+                         gfx::Align::center);
+            }
+            else
+            {
+                ui::text(over, fonts.regular, T("Port 9192 on your console IP"), qr_card.x + 24,
+                         qr_card.y + 84, 18, palette::muted);
+                ui::text(over, fonts.regular, T("Start the daemon to view the QR."), qr_card.x + 24,
+                         qr_card.y + 114, 16, palette::faint);
+            }
             break;
         }
         case Section::about:
@@ -2792,6 +3064,9 @@ class Discord final : public app::Concept
     mutable std::string version_;
     mutable std::vector<bool> coffee_qr_;
     mutable int coffee_qr_size_ = 0;
+    mutable std::vector<bool> remote_qr_;
+    mutable int remote_qr_size_ = 0;
+    mutable std::string remote_qr_url_;
     std::vector<bool> qr_;
     int qr_size_ = 0;
     Column column_ = Column::guilds;
@@ -2801,6 +3076,8 @@ class Discord final : public app::Concept
     int scroll_ = 0;
     bool composing_ = false;
     bool confirm_logout_ = false;
+    bool confirm_rollback_ = false;
+    std::string health_note_;
     bool call_view_ = false; // the call screen replaces the chat while in a voice channel
     int logout_focus_ = 0;
     std::string draft_;
