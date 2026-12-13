@@ -42,38 +42,80 @@ typedef struct stream_avcap stream_avcap_t;
  * read yet"). It is transient; the caller should poll again instead of ending the stream. */
 #define STREAM_AVCAP_NOTHING (-0x1004)
 
-/* Resolve libSceAvcap2 + libSceResourceArbitrator once per process. */
-int stream_avcap_global_init(void);
+#ifdef __cplusplus
+extern "C"
+{
+#endif
 
-/* Start HW H.264 video capture + share-ring float32 audio capture + Opus encoder. */
-stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg);
+    typedef struct stream_avcap_profile
+    {
+        int configured;
+        int allow_video;
+        int allow_screen;
+        int use_block_1360;
+        int needs_delta;
+        uint32_t query_buffers_off;
+        uint32_t stream_buffer_off;
+        uint8_t query_prologue[16];
+        size_t query_prologue_len;
+        uint8_t stream_prologue[16];
+        size_t stream_prologue_len;
+    } stream_avcap_profile_t;
 
-/* Stop and release all handles + ResourceArbitrator(165) display slot. */
-void stream_avcap_close(stream_avcap_t *cap);
+    typedef struct stream_avcap_probe_info
+    {
+        uint32_t fw_raw;
+        char avcap_hash[17];
+        char path_kind[24];
+        int video_supported;
+        int screen_supported;
+        int qbuf_verified;
+        int sbuf_verified;
+        char detail[128];
+    } stream_avcap_probe_info_t;
 
-/* Request an immediate IDR keyframe from the HW encoder. */
-void stream_avcap_request_keyframe(stream_avcap_t *cap);
+    /* Apply signed firmware profile overrides before or after global_init. */
+    void stream_avcap_apply_profile(const stream_avcap_profile_t *prof);
 
-/* Debug/acceptance: write the next IDR (Annex-B, SPS/PPS included) to path. */
-void stream_avcap_request_snapshot(const char *path);
+    /* Read last probe summary (calls stream_avcap_global_init on first probe). */
+    void stream_avcap_get_probe_info(stream_avcap_probe_info_t *out);
 
-/* Latest one-second PCM level from the game/system mix. */
-float stream_avcap_pcm_peak(void);
-float stream_avcap_pcm_mean(void);
+    /* Resolve libSceAvcap2 + libSceResourceArbitrator once per process. */
+    int stream_avcap_global_init(void);
 
-/* Blocking read of one Annex-B H.264 frame (SPS+PPS auto-prepended before IDR).
- * Returns frame length in bytes, 0 on privacy-guard skip, or <0 on fatal error.
- */
-int stream_avcap_read_video(stream_avcap_t *cap, uint8_t *out, size_t out_cap, int *is_keyframe,
-                            uint64_t *pts_us);
+    /* Start HW H.264 video capture + share-ring float32 audio capture + Opus encoder. */
+    stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg);
 
-/* Opens audio capture if it is not running yet (it fails while no game is
- * running). Returns 1 when audio is running. Call from the audio pump only. */
-int stream_avcap_ensure_audio(stream_avcap_t *cap);
+    /* Stop and release all handles + ResourceArbitrator(165) display slot. */
+    void stream_avcap_close(stream_avcap_t *cap);
 
-/* Blocking read of one 20ms Opus packet (48kHz stereo, 960 samples).
- * Returns packet length in bytes, or <0 on fatal error.
- */
-int stream_avcap_read_audio_opus(stream_avcap_t *cap, uint8_t *out, size_t out_cap);
+    /* Request an immediate IDR keyframe from the HW encoder. */
+    void stream_avcap_request_keyframe(stream_avcap_t *cap);
+
+    /* Debug/acceptance: write the next IDR (Annex-B, SPS/PPS included) to path. */
+    void stream_avcap_request_snapshot(const char *path);
+
+    /* Latest one-second PCM level from the game/system mix. */
+    float stream_avcap_pcm_peak(void);
+    float stream_avcap_pcm_mean(void);
+
+    /* Blocking read of one Annex-B H.264 frame (SPS+PPS auto-prepended before IDR).
+     * Returns frame length in bytes, 0 on privacy-guard skip, or <0 on fatal error.
+     */
+    int stream_avcap_read_video(stream_avcap_t *cap, uint8_t *out, size_t out_cap, int *is_keyframe,
+                                uint64_t *pts_us);
+
+    /* Opens audio capture if it is not running yet (it fails while no game is
+     * running). Returns 1 when audio is running. Call from the audio pump only. */
+    int stream_avcap_ensure_audio(stream_avcap_t *cap);
+
+    /* Blocking read of one 20ms Opus packet (48kHz stereo, 960 samples).
+     * Returns packet length in bytes, or <0 on fatal error.
+     */
+    int stream_avcap_read_audio_opus(stream_avcap_t *cap, uint8_t *out, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

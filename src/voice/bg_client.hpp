@@ -66,6 +66,18 @@ bool set_presence_yield(bool on, std::string *error);
 // One-line STATUS reply from the daemon, or empty on failure.
 std::string status_line();
 
+// Query daemon capability/health JSON via CAPS ("OK <json>" -> "<json>"), or "".
+std::string fetch_caps();
+
+// Ask the running daemon to reload /data/ps5discord/fw-profiles.json and re-probe.
+bool notify_profile_updated();
+
+// Push a signed fw-profiles-v1.json + sig_hex to the daemon over :9191.
+bool push_signed_profile(const std::string &json, const std::string &sig_hex);
+
+// Keep the daemon alive in the background with exponential backoff (max 3 restarts).
+void start_watchdog(const std::string &elf_path);
+
 // Daemon status when it owns the call, otherwise `local` (the in-app engine).
 Status live(const Status &local);
 

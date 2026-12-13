@@ -4,6 +4,8 @@
 
 #include "voice/bg_client.hpp"
 
+#include "dc/util/base64.hpp"
+#include "health/health_service.hpp"
 #include "voice/bg_protocol.hpp"
 #include "voice/mic.hpp"
 
@@ -444,11 +446,10 @@ bool join(const JoinInfo &info, bool muted, std::string *error)
 {
     char cmd[2048];
     const std::string guild = dc::bg_encode_guild(info.guild_id);
-    const int n =
-        std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c %s", info.endpoint.c_str(),
-                      info.token.c_str(), info.session_id.c_str(), info.server_id.c_str(),
-                      info.channel_id.c_str(), info.user_id.c_str(), muted ? '1' : '0',
-                      guild.c_str());
+    const int n = std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c %s",
+                                info.endpoint.c_str(), info.token.c_str(), info.session_id.c_str(),
+                                info.server_id.c_str(), info.channel_id.c_str(),
+                                info.user_id.c_str(), muted ? '1' : '0', guild.c_str());
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(cmd))
     {
         *error = "JOIN command too long";
@@ -593,6 +594,110 @@ std::string status_line()
     std::string reply;
     exchange("STATUS", &reply, 1000);
     return reply;
+}
+
+std::string fetch_caps()
+{
+    std::string reply;
+    if (!exchange("CAPS", &reply, 600))
+    {
+        return {};
+    }
+    if (reply.rfind("OK ", 0) == 0)
+    {
+        return reply.substr(3);
+    }
+    return {};
+}
+
+bool notify_profile_updated()
+{
+    std::string reply;
+    return exchange("PROFILE", &reply, 1200) && reply.rfind("OK", 0) == 0;
+}
+
+bool push_signed_profile(const std::string &json, const std::string &sig_hex)
+{
+    if (json.empty() || sig_hex.empty())
+    {
+        return false;
+    }
+    const std::string b64 = dc::util::base64(json.data(), json.size(), false, true);
+    std::string reply;
+    return exchange("PROFILE_PUT " + b64 + " " + sig_hex, &reply, 1500) &&
+           reply.rfind("OK", 0) == 0;
+}
+
+void start_watchdog(const std::string &elf_path)
+{
+    static std::atomic<bool> started{false};
+    if (started.exchange(true))
+    {
+        return;
+    }
+    std::thread(
+        [elf_path]
+        {
+            using namespace hui::health;
+            int failures = 0;
+            int backoff_s = 2;
+            for (;;)
+            {
+                if (HealthService::instance().safe_mode())
+                {
+                    ::sleep(5);
+                    continue;
+                }
+                if (!HealthService::instance().local_caps().allowed(Feature::daemon_rpc))
+                {
+                    HealthService::instance().set_daemon_up(false);
+                    ::sleep(5);
+                    continue;
+                }
+                if (available())
+                {
+                    failures = 0;
+                    backoff_s = 2;
+                    HealthService::instance().set_daemon_up(true);
+                    const std::string caps = fetch_caps();
+                    if (!caps.empty())
+                    {
+                        HealthService::instance().update_daemon_caps_json(caps);
+                    }
+                    ::sleep(10);
+                    continue;
+                }
+
+                ++failures;
+                HealthService::instance().set_daemon_up(false);
+                std::string status;
+                if (ensure_daemon(elf_path, &status))
+                {
+                    failures = 0;
+                    backoff_s = 2;
+                    HealthService::instance().set_daemon_up(true);
+                    const std::string caps = fetch_caps();
+                    if (!caps.empty())
+                    {
+                        HealthService::instance().update_daemon_caps_json(caps);
+                    }
+                }
+                else
+                {
+                    HealthService::instance().local_caps().record_failure(
+                        Feature::daemon_rpc, 1,
+                        status.empty() ? "Background daemon unreachable" : status, 3);
+                    if (failures >= 3)
+                    {
+                        std::printf("[voice] daemon watchdog tripped after %d failures: %s\n",
+                                    failures, status.c_str());
+                    }
+                    ::sleep(static_cast<unsigned>(backoff_s));
+                    backoff_s = std::min(8, backoff_s * 2);
+                }
+            }
+        })
+        .detach();
 }
 
 Status live(const Status &local)

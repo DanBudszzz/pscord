@@ -13,6 +13,7 @@
 #include "gamebase/hermes_ui.h"
 #include "stream/stream_log.h"
 
+#include <ps5/kernel.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -35,6 +36,7 @@ namespace
 {
 
 constexpr const char *kEnablePath = "/data/ps5discord/gamebase.on";
+constexpr const char *kForcePath = "/data/ps5discord/gamebase.force";
 constexpr const char *kRestartPath = "/data/ps5discord/gamebase.restart";
 // The bundle is evaluated once per SceShellUI. If it was already evaluated
 // before the hook existed, only a shell restart makes it pass through again.
@@ -47,6 +49,8 @@ constexpr int kProcessCheckMs = 1000;
 std::mutex g_mu;
 Status g_status;
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_fw_allowed_override{false};
+std::atomic<bool> g_fw_gate_logged{false};
 std::thread g_thread;
 
 bool exists(const char *path)
@@ -302,9 +306,36 @@ void stop()
     }
 }
 
+void set_firmware_allowed(bool allowed)
+{
+    g_fw_allowed_override.store(allowed);
+}
+
+bool firmware_allowed()
+{
+    if (g_fw_allowed_override.load() || exists(kForcePath))
+    {
+        return true;
+    }
+    const uint32_t fw_hi = (kernel_get_fw_version() >> 16) & 0xffffu;
+    return fw_hi > 0 && fw_hi < 0x1160u;
+}
+
 bool enabled()
 {
-    return exists(kEnablePath);
+    if (!exists(kEnablePath))
+    {
+        return false;
+    }
+    if (!firmware_allowed())
+    {
+        if (!g_fw_gate_logged.exchange(true))
+        {
+            slog("[gamebase] disabled on FW >= 11.60; use Phone Remote (:9192)\n");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool set_enabled(bool on)

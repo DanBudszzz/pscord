@@ -34,6 +34,11 @@ void stop();
 bool enabled();
 bool set_enabled(bool on);
 
+// Firmware compatibility gate: on FW >= 11.60 Game Base HBC patching is
+// gated off unless a signed profile permits it or /data/ps5discord/gamebase.force exists.
+void set_firmware_allowed(bool allowed);
+bool firmware_allowed();
+
 Status status();
 
 } // namespace gamebase
