@@ -20,11 +20,6 @@ read -r -a sanitizers <<< "${HOST_TEST_SANITIZERS:--fsanitize=address,undefined 
 
 sources=("$gtest/googletest/src/gtest-all.cc" "$gtest/googletest/src/gtest_main.cc")
 while IFS= read -r -d '' test_source; do
-    if [[ -f $root/release/foreground.json ]]; then
-        case "${test_source##*/}" in
-            hbc_patch_test.cpp|gamebase_web_test.cpp|autostart_test.cpp) continue ;;
-        esac
-    fi
     sources+=("$test_source")
 done < <(find "$root/tests/unit" -type f -name '*_test.cpp' -print0 | sort -z)
 while IFS= read -r line; do
@@ -37,11 +32,6 @@ while IFS= read -r line; do
         for match in "${matches[@]}"; do sources+=("$root/$match"); done
         continue
     fi
-    # The matched tests and their historical modules are outside this edition.
-    case "$line" in
-        src/gamebase/*|src/voice/autostart.cpp)
-            if [[ -f $root/release/foreground.json ]]; then continue; fi ;;
-    esac
     [[ -f $root/$line ]] || { echo "tests/unit/sources.txt: missing $line" >&2; exit 2; }
     sources+=("$root/$line")
 done < "$root/tests/unit/sources.txt"
@@ -69,7 +59,7 @@ for source in "${sources[@]}"; do
     objects+=("$object")
 done
 ninja_inputs=("${objects[@]}" "$cxx")
-# Host unit tests link system zlib for src/pkg PFSC (console builds use .deps zlib).
+# Host unit tests link system zlib (src/pkg PFSC) and OpenSSL libcrypto (src/health).
 ninja_edge LINK "$build/unit_tests" "$cxx" "${flags[@]}" -pthread "${sanitizers[@]}" \
-    "${objects[@]}" "${ldflags[@]}" -lm -lz -o "$build/unit_tests"
+    "${objects[@]}" "${ldflags[@]}" -lm -lz -lcrypto -o "$build/unit_tests"
 ninja_run

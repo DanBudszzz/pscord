@@ -31,6 +31,12 @@ bool handle_web(int fd, const std::string &request_line);
 // never reach LINK, RELAY, PUMP or the stream commands.
 constexpr uint16_t kWebPort = 9192;
 
+using HealthProvider = std::string (*)();
+using RecoverHandler = bool (*)(std::string *error);
+
+void set_health_provider(HealthProvider provider);
+void set_recover_handler(RecoverHandler handler);
+
 } // namespace gamebase
 
 #endif

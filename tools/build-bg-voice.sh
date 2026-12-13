@@ -22,7 +22,11 @@ rm -rf "$build"
 mkdir -p "$build" "$(dirname "$out")"
 bash "$root/tools/build-gamebase-cave.sh" "$root/build/gamebase"
 
-stub_cc=${PS5_CLANG:-clang}
+stub_cc=${PS5_CLANG:-$(command -v clang-18 || command -v clang || true)}
+[[ -n $stub_cc ]] || {
+    echo "bg-voice: clang-18 or clang is required for import stubs" >&2
+    exit 1
+}
 "$stub_cc" --target=x86_64-pc-freebsd -fPIC -shared -nostdlib -fuse-ld=lld \
     -Wl,-soname,libSceAudioIn.sprx -o "$build/libSceAudioIn.so" \
     "$root/tools/stubs/libSceAudioIn.c"
@@ -31,12 +35,14 @@ flags=(-std=c++20 -O2 -Wall -Wextra -fexceptions -frtti
     -I"$root/src" -I"$root/build/gamebase" -I"$dave/include"
     -I"$pacbrew/include" -I"$pacbrew/include/opus")
 
-# Record only the revision, never the local path or branch name.
-revision=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || true)
-if [[ $revision =~ ^[0-9a-f]{12}$ ]]; then flags+=("-DPSCORD_DIAG_REV=\"$revision\""); fi
-
 sources=(
     "$root/payload/bg-voice.cpp"
+    "$root/src/core/save_file.cpp"
+    "$root/src/health/capabilities.cpp"
+    "$root/src/health/crypto_verify.cpp"
+    "$root/src/health/firmware_profile.cpp"
+    "$root/src/health/sig_scan.c"
+    "$root/src/update/bundle_installer.cpp"
     "$root/src/voice/autostart.cpp"
     "$root/src/voice/engine.cpp"
     "$root/src/voice/mic.cpp"
@@ -55,7 +61,6 @@ sources=(
     "$root/src/stream/stream_avcap.c"
     "$root/src/stream/stream_log.c"
     "$root/src/stream/rtp_packetizer.cpp"
-    "$root/src/stream/stream_diagnostics.cpp"
     "$root/src/stream/srtp_frame.cpp"
     "$root/src/stream/stream_dave.cpp"
     "$root/src/stream/stream_session.cpp"

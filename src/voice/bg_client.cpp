@@ -4,9 +4,13 @@
 
 #include "voice/bg_client.hpp"
 
+#include "dc/util/base64.hpp"
+#include "health/health_service.hpp"
 #include "voice/bg_protocol.hpp"
+#include "voice/mic.hpp"
 
 #include "audio/stream_ring.hpp"
+#include "dc/voice_protocol.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,7 +37,9 @@ bool send_all(int fd, const char *data, size_t size)
     size_t sent = 0;
     while (sent < size)
     {
-        const ssize_t n = ::send(fd, data + sent, size - sent, 0);
+        // The daemon can be replaced mid-call (Go Live restarts it); a plain
+        // send would raise SIGPIPE in the app, whose default action is death.
+        const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
         if (n <= 0)
         {
             return false;
@@ -439,10 +445,11 @@ void start_presence_link()
 bool join(const JoinInfo &info, bool muted, std::string *error)
 {
     char cmd[2048];
-    const int n =
-        std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c", info.endpoint.c_str(),
-                      info.token.c_str(), info.session_id.c_str(), info.server_id.c_str(),
-                      info.channel_id.c_str(), info.user_id.c_str(), muted ? '1' : '0');
+    const std::string guild = dc::bg_encode_guild(info.guild_id);
+    const int n = std::snprintf(cmd, sizeof(cmd), "JOIN %s %s %s %s %s %s %c %s",
+                                info.endpoint.c_str(), info.token.c_str(), info.session_id.c_str(),
+                                info.server_id.c_str(), info.channel_id.c_str(),
+                                info.user_id.c_str(), muted ? '1' : '0', guild.c_str());
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(cmd))
     {
         *error = "JOIN command too long";
@@ -589,6 +596,110 @@ std::string status_line()
     return reply;
 }
 
+std::string fetch_caps()
+{
+    std::string reply;
+    if (!exchange("CAPS", &reply, 600))
+    {
+        return {};
+    }
+    if (reply.rfind("OK ", 0) == 0)
+    {
+        return reply.substr(3);
+    }
+    return {};
+}
+
+bool notify_profile_updated()
+{
+    std::string reply;
+    return exchange("PROFILE", &reply, 1200) && reply.rfind("OK", 0) == 0;
+}
+
+bool push_signed_profile(const std::string &json, const std::string &sig_hex)
+{
+    if (json.empty() || sig_hex.empty())
+    {
+        return false;
+    }
+    const std::string b64 = dc::util::base64(json.data(), json.size(), false, true);
+    std::string reply;
+    return exchange("PROFILE_PUT " + b64 + " " + sig_hex, &reply, 1500) &&
+           reply.rfind("OK", 0) == 0;
+}
+
+void start_watchdog(const std::string &elf_path)
+{
+    static std::atomic<bool> started{false};
+    if (started.exchange(true))
+    {
+        return;
+    }
+    std::thread(
+        [elf_path]
+        {
+            using namespace hui::health;
+            int failures = 0;
+            int backoff_s = 2;
+            for (;;)
+            {
+                if (HealthService::instance().safe_mode())
+                {
+                    ::sleep(5);
+                    continue;
+                }
+                if (!HealthService::instance().local_caps().allowed(Feature::daemon_rpc))
+                {
+                    HealthService::instance().set_daemon_up(false);
+                    ::sleep(5);
+                    continue;
+                }
+                if (available())
+                {
+                    failures = 0;
+                    backoff_s = 2;
+                    HealthService::instance().set_daemon_up(true);
+                    const std::string caps = fetch_caps();
+                    if (!caps.empty())
+                    {
+                        HealthService::instance().update_daemon_caps_json(caps);
+                    }
+                    ::sleep(10);
+                    continue;
+                }
+
+                ++failures;
+                HealthService::instance().set_daemon_up(false);
+                std::string status;
+                if (ensure_daemon(elf_path, &status))
+                {
+                    failures = 0;
+                    backoff_s = 2;
+                    HealthService::instance().set_daemon_up(true);
+                    const std::string caps = fetch_caps();
+                    if (!caps.empty())
+                    {
+                        HealthService::instance().update_daemon_caps_json(caps);
+                    }
+                }
+                else
+                {
+                    HealthService::instance().local_caps().record_failure(
+                        Feature::daemon_rpc, 1,
+                        status.empty() ? "Background daemon unreachable" : status, 3);
+                    if (failures >= 3)
+                    {
+                        std::printf("[voice] daemon watchdog tripped after %d failures: %s\n",
+                                    failures, status.c_str());
+                    }
+                    ::sleep(static_cast<unsigned>(backoff_s));
+                    backoff_s = std::min(8, backoff_s * 2);
+                }
+            }
+        })
+        .detach();
+}
+
 Status live(const Status &local)
 {
     return take_live(local);
@@ -673,6 +784,155 @@ void start_relay(hui::audio::StreamRing *ring)
             }
         })
         .detach();
+}
+
+namespace
+{
+
+std::atomic<bool> mic_wanted{false};
+std::atomic<bool> mic_thread_started{false};
+std::atomic<unsigned> mic_generation{0};
+std::atomic<int> mic_active_fd{-1};
+
+// One connection per attach; the daemon keeps it open and reads PCM until the
+// socket closes. "MICIN <rate>" is answered with OK when the daemon accepts.
+bool mic_connect(int *out_fd, int rate)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        return false;
+    }
+    timeval tv{};
+    tv.tv_sec = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kPort);
+    addr.sin_addr.s_addr = inet_addr(kHost);
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+    {
+        ::close(fd);
+        return false;
+    }
+    char command[32];
+    const int n = std::snprintf(command, sizeof(command), "MICIN %d\n", rate);
+    char reply[4] = {};
+    if (n <= 0 || !send_all(fd, command, size_t(n)) || ::recv(fd, reply, 3, MSG_WAITALL) != 3 ||
+        std::memcmp(reply, "OK\n", 3) != 0)
+    {
+        ::close(fd);
+        return false;
+    }
+    *out_fd = fd;
+    return true;
+}
+
+void mic_relay_loop()
+{
+    for (;;)
+    {
+        while (!mic_wanted.load())
+        {
+            ::usleep(200 * 1000);
+        }
+        const unsigned gen = mic_generation.load();
+        voice::Mic mic;
+        std::string error;
+        int attempts = 0;
+        // The in-app engine releases the microphone a moment after the daemon
+        // takes the call; retry briefly instead of giving up on that race.
+        while (mic_wanted.load() && mic_generation.load() == gen && !mic.open(error))
+        {
+            if (attempts++ == 0 || attempts % 20 == 0)
+            {
+                std::printf("[voice] mic relay: %s\n", error.c_str());
+            }
+            if (attempts >= 50)
+            {
+                std::printf("[voice] mic relay: giving up until the next call\n");
+                mic_wanted.store(false);
+                break;
+            }
+            ::usleep(100 * 1000);
+        }
+        if (!mic_wanted.load() || mic_generation.load() != gen)
+        {
+            continue;
+        }
+        const int rate = mic.rate();
+        bool reported = false;
+        std::vector<int16_t> frame;
+        while (mic_wanted.load() && mic_generation.load() == gen)
+        {
+            int fd = -1;
+            if (!mic_connect(&fd, rate))
+            {
+                if (!reported)
+                {
+                    std::printf("[voice] mic relay: daemon did not accept MICIN\n");
+                    reported = true;
+                }
+                ::usleep(1000 * 1000);
+                continue;
+            }
+            mic_active_fd.store(fd);
+            reported = false;
+            std::printf("[voice] mic relay attached rate=%d\n", rate);
+            while (mic_wanted.load() && mic_generation.load() == gen)
+            {
+                if (!mic.pop(frame))
+                {
+                    ::usleep(2 * 1000);
+                    continue;
+                }
+                if (!send_all(fd, reinterpret_cast<const char *>(frame.data()),
+                              frame.size() * sizeof(int16_t)))
+                {
+                    break;
+                }
+            }
+            int expected = fd;
+            mic_active_fd.compare_exchange_strong(expected, -1);
+            ::close(fd);
+            std::printf("[voice] mic relay lost\n");
+            if (!mic_wanted.load() || mic_generation.load() != gen)
+            {
+                break;
+            }
+            ::usleep(500 * 1000);
+        }
+        mic.close();
+    }
+}
+
+} // namespace
+
+void start_mic_relay()
+{
+    mic_generation.fetch_add(1);
+    mic_wanted.store(true);
+    const int old = mic_active_fd.exchange(-1);
+    if (old >= 0)
+    {
+        ::shutdown(old, SHUT_RDWR);
+    }
+    if (mic_thread_started.exchange(true))
+    {
+        return;
+    }
+    std::thread(mic_relay_loop).detach();
+}
+
+void stop_mic_relay()
+{
+    mic_wanted.store(false);
+    const int old = mic_active_fd.exchange(-1);
+    if (old >= 0)
+    {
+        ::shutdown(old, SHUT_RDWR);
+    }
 }
 
 } // namespace voice::bg

@@ -84,14 +84,7 @@ test-deps:
 	@printf '%s\n' '==> [test-deps] Fetching the pinned host-only GoogleTest source'
 	@bash tools/setup-test-dependencies.sh >/dev/null
 
-.PHONY: test-direct-calls test-stream-sender
-test-stream-sender:
-	@bash tools/test-stream-sender.sh
-
-test-direct-calls:
-	@bash tools/test-direct-calls.sh
-
-test-unit: test-direct-calls
+test-unit:
 	@bash tools/build-tests.sh
 	@printf '%s\n' '==> [test-unit] Running host-native GoogleTest application tests'
 	@ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=tests/unit/lsan.supp \
@@ -144,11 +137,9 @@ $(DAVE_ARCHIVE): tools/build-dave.sh $(wildcard tools/dave-overlay/*.cpp tools/d
 
 dave: $(DAVE_ARCHIVE)
 
-.PHONY: app-foreground
-app: app-foreground
-app-foreground: $(RUNTIME) opengl $(DAVE_ARCHIVE)
-	@printf '%s\n' '==> [app] Building the foreground prerelease app folder'
-	@bash tools/build-foreground.sh Folder
+app: $(RUNTIME) opengl $(DAVE_ARCHIVE)
+	@printf '%s\n' '==> [app] Compiling, linking, signing, and assembling the app folder'
+	@bash tools/build.sh Folder
 
 deploy:
 	@printf '%s\n' '==> [deploy] Building and publishing the app folder over FTP'

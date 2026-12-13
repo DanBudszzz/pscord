@@ -40,6 +40,29 @@ float g_master = 1.0f;
 std::string g_user_gain;
 bool g_last_screen = false;
 bool g_last_stream = false;
+bool g_app_owns_call = false;
+bool g_gamebase_enabled = false;
+bool g_recover_ok = true;
+int g_recover_calls = 0;
+
+std::string mock_health_json()
+{
+    return "{\"ok\":true,\"backup_available\":true,\"backup_version\":\"01.000.036\","
+           "\"caps\":{\"features\":{\"avcap_screen\":{\"state\":\"degraded\","
+           "\"reason\":\"Whole screen unavailable on this firmware\"}}}}";
+}
+
+bool mock_recover_handler(std::string *error)
+{
+    ++g_recover_calls;
+    if (!g_recover_ok)
+    {
+        if (error)
+            *error = "disk_error";
+        return false;
+    }
+    return true;
+}
 
 std::string request(const std::string &method, const std::string &path, const std::string &host,
                     const std::string &origin = {})
@@ -57,6 +80,33 @@ struct Exchange
     bool handled = false;
     std::string text;
 };
+
+Exchange call_http_9191(const std::string &raw)
+{
+    int fds[2] = {-1, -1};
+    Exchange out;
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+    {
+        return out;
+    }
+    out.handled = gamebase::handle_http(fds[0], raw);
+    if (!out.handled)
+    {
+        ::close(fds[0]);
+    }
+    char buf[4096];
+    for (;;)
+    {
+        const ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+        if (n <= 0)
+        {
+            break;
+        }
+        out.text.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fds[1]);
+    return out;
+}
 
 Exchange call(const std::string &raw)
 {
@@ -182,7 +232,7 @@ VoiceOwner voice_owner()
 
 bool voice_app_owns_call()
 {
-    return false;
+    return g_app_owns_call;
 }
 
 VoiceSelf voice_self()
@@ -228,7 +278,7 @@ namespace gamebase
 // The remote must work with the Game Base card off: that is the whole point.
 bool enabled()
 {
-    return false;
+    return g_gamebase_enabled;
 }
 
 } // namespace gamebase
@@ -449,6 +499,18 @@ TEST(WebRemote, QueuesAVoiceJoinForTheConsole)
     EXPECT_EQ(g_voice.channel_id, "7");
 }
 
+TEST(WebRemote, QueuesADmVoiceJoinWithEmptyGuild)
+{
+    g_voice_calls = 0;
+    const auto reply = call(request("POST", "/api/join?guild=&channel=7", "192.0.2.10:9192"));
+    ASSERT_TRUE(reply.handled);
+    EXPECT_TRUE(has(reply.text, "200 OK"));
+    EXPECT_EQ(g_voice_calls, 1);
+    EXPECT_EQ(g_voice.kind, dc::presence::VoiceCommand::Kind::join);
+    EXPECT_EQ(g_voice.guild_id, "");
+    EXPECT_EQ(g_voice.channel_id, "7");
+}
+
 TEST(WebRemote, EmptyJoinIsIgnored)
 {
     g_voice_calls = 0;
@@ -536,4 +598,95 @@ TEST(WebRemote, ChannelsCarryPeopleAndLevels)
     EXPECT_TRUE(has(current.text, "\"in_call\":true"));
     EXPECT_TRUE(has(current.text, "\"channel\":\"Lounge\""));
     EXPECT_TRUE(has(current.text, "\"name\":\"Ana\""));
+}
+
+TEST(WebRemote, HealthEndpointIncludesSecurityHeadersAndStatus)
+{
+    gamebase::set_health_provider(mock_health_json);
+    const auto page = call(request("GET", "/", "192.0.2.10:9192"));
+    ASSERT_TRUE(page.handled);
+    EXPECT_TRUE(has(page.text, "Content-Security-Policy:"));
+    EXPECT_TRUE(has(page.text, "X-Content-Type-Options: nosniff"));
+    EXPECT_TRUE(has(page.text, "X-Frame-Options: DENY"));
+    EXPECT_TRUE(has(page.text, "Referrer-Policy: no-referrer"));
+    EXPECT_TRUE(has(page.text, "healthBanner"));
+
+    const auto reply = call(request("GET", "/api/health", "192.0.2.10:9192"));
+    ASSERT_TRUE(reply.handled);
+    EXPECT_TRUE(has(reply.text, "200 OK"));
+    EXPECT_TRUE(has(reply.text, "\"backup_version\":\"01.000.036\""));
+    EXPECT_TRUE(has(reply.text, "X-Content-Type-Options: nosniff"));
+    gamebase::set_health_provider(nullptr);
+}
+
+TEST(WebRemote, RecoverEndpointEnforcesConfirmationCallStateAndOrigin)
+{
+    g_recover_calls = 0;
+    g_recover_ok = true;
+    g_app_owns_call = false;
+    gamebase::set_recover_handler(nullptr);
+
+    // 1. Missing Origin rejected even with confirm=rollback.
+    auto r = call(request("POST", "/api/recover?confirm=rollback", "192.0.2.10:9192"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "403"));
+    EXPECT_EQ(g_recover_calls, 0);
+
+    // 2. Wrong confirm parameter rejected even with matching Origin.
+    r = call(
+        request("POST", "/api/recover?confirm=wrong", "192.0.2.10:9192", "http://192.0.2.10:9192"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "403"));
+
+    // 3. Cross-origin rejected before reaching recover.
+    r = call(request("POST", "/api/recover?confirm=rollback", "192.0.2.10:9192",
+                     "http://192.0.2.10:9192.evil.com"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "403"));
+
+    // 4. Active in-app call blocks rollback (409).
+    gamebase::set_recover_handler(mock_recover_handler);
+    g_app_owns_call = true;
+    r = call(request("POST", "/api/recover?confirm=rollback", "192.0.2.10:9192",
+                     "http://192.0.2.10:9192"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "409"));
+    EXPECT_EQ(g_recover_calls, 0);
+
+    // 5. Missing handler returns 409 rollback_unavailable.
+    g_app_owns_call = false;
+    gamebase::set_recover_handler(nullptr);
+    r = call(request("POST", "/api/recover?confirm=rollback", "192.0.2.10:9192",
+                     "http://192.0.2.10:9192"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "409"));
+    EXPECT_TRUE(has(r.text, "rollback_unavailable"));
+
+    // 6. Valid matching Origin + confirm=rollback invokes handler and returns 200.
+    gamebase::set_recover_handler(mock_recover_handler);
+    r = call(request("POST", "/api/recover?confirm=rollback", "192.0.2.10:9192",
+                     "http://192.0.2.10:9192"));
+    ASSERT_TRUE(r.handled);
+    EXPECT_TRUE(has(r.text, "200 OK"));
+    EXPECT_TRUE(has(r.text, "\"rolled_back\":true"));
+    EXPECT_EQ(g_recover_calls, 1);
+
+    gamebase::set_recover_handler(nullptr);
+    g_app_owns_call = false;
+}
+
+TEST(WebRemote, Port9191RejectsPrefixMatchedEvilOriginHost)
+{
+    g_gamebase_enabled = true;
+    const auto evil = call_http_9191(
+        request("GET", "/api/status", "127.0.0.1:9191", "http://127.0.0.1:9191.evil.com"));
+    EXPECT_TRUE(evil.handled);
+    EXPECT_TRUE(has(evil.text, "403"));
+    EXPECT_TRUE(has(evil.text, "cross-origin"));
+
+    const auto ok =
+        call_http_9191(request("GET", "/api/status", "127.0.0.1:9191", "http://127.0.0.1:9191"));
+    EXPECT_TRUE(ok.handled);
+    EXPECT_TRUE(has(ok.text, "200 OK"));
+    g_gamebase_enabled = false;
 }

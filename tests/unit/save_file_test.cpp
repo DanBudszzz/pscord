@@ -49,9 +49,12 @@ TEST(SaveFile, RejectsCorruptionTruncationKindAndTrailingBytes)
 
 TEST(SaveFile, WritesAtomicallyAndReadsBack)
 {
-    char directory[] = "/tmp/hui-save-XXXXXX";
-    ASSERT_NE(mkdtemp(directory), nullptr);
-    const std::string root = std::string(directory) + "/data";
+    const char *tmp = std::getenv("TMPDIR");
+    std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/hui-save-XXXXXX";
+    std::vector<char> directory(pattern.begin(), pattern.end());
+    directory.push_back('\0');
+    ASSERT_NE(mkdtemp(directory.data()), nullptr);
+    const std::string root = std::string(directory.data()) + "/data";
     ASSERT_TRUE(hui::save::ensure_directory(root));
     ASSERT_TRUE(hui::save::ensure_directory(root));
     const std::string path = root + "/settings.bin";
@@ -67,7 +70,7 @@ TEST(SaveFile, WritesAtomicallyAndReadsBack)
 
     unlink(path.c_str());
     rmdir(root.c_str());
-    rmdir(directory);
+    rmdir(directory.data());
 }
 
 TEST(Settings, RoundTripsEveryField)

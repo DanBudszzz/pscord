@@ -76,10 +76,6 @@ Snapshot sample()
                     channel("d3", "Oyun Ekibi", 3)};
     dms.channels[0].icon_url = avatar(0);
     dms.channels[1].icon_url = avatar(3);
-    dms.channels[0].peer_id = "Mert";
-    dms.channels[1].peer_id = "Elif";
-    if (std::getenv("PREVIEW_DM_CALL"))
-        dms.channels[0].call.sync("sample-call", true, false);
     dms.channels[0].unread = true;
     dms.channels[0].mentions = 2;
     dms.mentions = 2;
@@ -347,42 +343,6 @@ void Client::set_voice_muted(bool muted)
     update([&](Snapshot &s) { s.voice_muted = muted; });
 }
 
-void Client::call_dm(const std::string &channel_id)
-{
-    update(
-        [&](Snapshot &s)
-        {
-            for (Channel &c : s.guilds.front().channels)
-                if (c.type == 1 && c.id == channel_id)
-                {
-                    c.call.sync("sample-call", false, true);
-                    s.voice_guild_id.clear();
-                    s.voice_channel_id = c.id;
-                }
-        });
-}
-
-void Client::respond_to_call(const std::string &channel_id, const std::string &message_id,
-                             bool answer)
-{
-    update(
-        [&](Snapshot &s)
-        {
-            for (Channel &c : s.guilds.front().channels)
-                if (c.id == channel_id && c.call.message == message_id && c.call.incoming())
-                {
-                    c.call.dismissed = true;
-                    if (answer)
-                    {
-                        s.voice_channel_id = c.id;
-                        s.voice_guild_id.clear();
-                        c.voice_users = {{s.me_id, s.me, s.me_avatar},
-                                         {c.peer_id, c.name, c.icon_url}};
-                    }
-                }
-        });
-}
-
 void Client::leave_voice()
 {
     update(
@@ -536,7 +496,13 @@ Updater &Updater::instance()
 }
 
 Updater::~Updater() = default;
+void Updater::set_boot_guard(hui::health::BootGuard *)
+{
+}
 void Updater::retry()
+{
+}
+void Updater::dismiss()
 {
 }
 
@@ -554,6 +520,20 @@ Status Updater::status() const
 bool Updater::blocking() const
 {
     return std::getenv("PREVIEW_UPDATE") != nullptr;
+}
+
+bool Updater::has_backup(std::string *) const
+{
+    return false;
+}
+
+bool Updater::rollback_now(std::string *)
+{
+    return false;
+}
+
+void Updater::prune_backups()
+{
 }
 
 } // namespace update

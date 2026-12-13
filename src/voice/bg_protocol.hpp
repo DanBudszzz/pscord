@@ -11,9 +11,11 @@ namespace voice::bg
 constexpr const char *kHost = "127.0.0.1";
 constexpr int kPort = 9191;
 constexpr int kElfLoaderPort = 9021;
-constexpr const char *kVersion = "6";
+constexpr const char *kVersion = "8";
 constexpr const char *kReadyPath = "/data/ps5discord/bg-voice.ready";
 constexpr const char *kLogPath = "/data/ps5discord/bg-voice.log";
+constexpr const char *kProfileDir = "/data/ps5discord";
+constexpr const char *kCapsPath = "/data/ps5discord/caps.json";
 // The app's sandbox has no /data, so the daemon persists the user token it
 // needs for background presence here after the app hands it over (AUTH).
 constexpr const char *kPresenceTokenPath = "/data/ps5discord/presence-token.txt";

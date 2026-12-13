@@ -15,6 +15,11 @@
 #include <string>
 #include <pthread.h>
 
+namespace hui::health
+{
+class BootGuard;
+}
+
 namespace update
 {
 
@@ -43,11 +48,15 @@ class Updater
   public:
     static Updater &instance();
 
+    void set_boot_guard(hui::health::BootGuard *guard);
+
     // current is this build's contentVersion; work_dir holds the download.
     void start(const std::string &current, const std::string &manifest_url,
                const std::string &work_dir);
     // Starts again after a failure.
     void retry();
+    // Dismisses a failed update screen so the player can use the current build.
+    void dismiss();
 
     Status status() const;
     // True while the app must not be used: an update is being checked for
@@ -56,12 +65,16 @@ class Updater
     // True once, when the new files are in place and the app should restart.
     bool take_restart();
 
+    bool has_backup(std::string *previous_version = nullptr) const;
+    bool rollback_now(std::string *error = nullptr);
+    void prune_backups();
+
   private:
     Updater() = default;
     ~Updater();
     void run();
-    bool check(std::string &bundle_url, std::string &sha256, size_t &size);
-    bool install(const std::string &bundle);
+    bool check(std::string &bundle_url, std::string &sha256, std::string &sig_hex, size_t &size);
+    bool install(const std::string &bundle, const std::string &sha256, const std::string &sig_hex);
     void set_phase(Phase phase, const std::string &error = {});
 
     mutable std::mutex lock_;
@@ -69,16 +82,13 @@ class Updater
     bool found_ = false;
     bool restart_ = false;
     double started_ = 0;
+    hui::health::BootGuard *boot_guard_ = nullptr;
     std::string current_;
     std::string manifest_url_;
     std::string work_dir_;
     pthread_t thread_{};
     bool running_ = false;
 };
-
-// Bundle layout, little-endian: "PSCUPD1\n", u32 file count, then per file
-// u16 path length, the path relative to the install folder, u64 size, bytes.
-constexpr char kBundleMagic[8] = {'P', 'S', 'C', 'U', 'P', 'D', '1', '\n'};
 
 // True when a ("NN.NNN.NNN") is newer than b; false for malformed versions.
 bool is_newer(const std::string &a, const std::string &b);

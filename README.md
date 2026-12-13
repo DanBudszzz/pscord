@@ -6,9 +6,7 @@
 
 A native Discord client for the jailbroken PS5. It is a standalone homebrew app, drawn with OpenGL and built around the controller.
 
-**01.000.034 foreground prerelease:** the installable `PPSA99190.zip` contains chat and voice while PSCord is open. Sign in with Discord's QR flow, open a one-to-one DM, and press **R2** to call; incoming calls offer **Answer** and **Decline**. Server voice also uses the app's own microphone and speaker path. This edition does not ship background voice, gameplay streaming, a phone remote, or automatic updates. It is a prerelease for hardware testing, separate from the `01.000.033` stable release.
-
-**Downloads:** [PSCord releases](https://github.com/DanBudszzz/pscord/releases) · **Source / PRs:** this repository · **Chat:** [Desstann Homebrew Discord](https://discord.gg/wfTch3qUa6)
+**Downloads:** [desstannsoftware.com](https://desstannsoftware.com/#pscord) · **Source / PRs:** this repository · **Chat:** [Desstann Homebrew Discord](https://discord.gg/wfTch3qUa6)
 
 > PSCord is unofficial and is not affiliated with Discord Inc. Discord's terms do not allow third-party clients, so use it at your own risk.
 
@@ -22,10 +20,11 @@ A native Discord client for the jailbroken PS5. It is a standalone homebrew app,
 - **Messages drawn like the desktop client**: markdown, mentions, replies, reactions, embeds, GIFs, stickers, custom emoji, attachments and avatars.
 - **Write messages** with an on-screen keyboard (Square).
 - **Voice channels**: join a call, hear everyone and talk with a headset mic. Call screen with a tile per person and speaking and muted marks, R2 to mute, Triangle to leave. Discord's end-to-end encrypted (DAVE) calls are supported.
-- **One-to-one voice calls**: open a friend's conversation under Direct Messages and press **R2 (Call)**. An incoming call shows **Answer** and **Decline**; Circle dismisses and declines it. In a call, **R2** mutes and **Triangle** hangs up. Keep PSCord open during the call.
+- **Rich Presence**: while signed in, your Discord profile shows the PS5 game the console is running as "Playing on PlayStation 5", with an optional game icon. A background daemon keeps reporting after the console closes PSCord to start a game. See [docs/PRESENCE.md](docs/PRESENCE.md) and [docs/BACKGROUND.md](docs/BACKGROUND.md).
+- **Go Live from your phone**: the background daemon serves a small control page on the LAN (`http://<PS5-IP>:9192/`) to start and stop your stream, move between voice channels, leave the call and mix it, on every firmware and while a game is running. See [docs/REMOTE.md](docs/REMOTE.md).
 - **Sign in from your phone**: scan the QR code with the Discord mobile app. The token stays on the console.
 - **Built-in unblock**: works around DNS and SNI-based Discord blocking inside the app (split TLS handshake, unfiltered DNS). No proxy and no system changes on the console.
-- **Foreground updates**: install the next foreground app from its GitHub release. The preview does not automatically change release channels.
+- **Self-updating & self-healing**: on launch it verifies OTA bundles (SHA-256, optional Ed25519, ELF/FSELF header checks) with atomic A/B backup & crash-loop rollback, Boot-Crumb Safe Mode, capability circuit breakers, `Health & Recovery` settings, and Ed25519-signed remote firmware compatibility profiles. See [docs/SELF_HEALING.md](docs/SELF_HEALING.md).
 - **Coming back to a call**: if the console suspended PSCord, it rejoins the voice channel when Discord reconnects, and mentions and direct messages raise a system notification.
 - **Community**: every few launches, and from Settings, PSCord offers [Desstann Homebrew](https://discord.gg/wfTch3qUa6).
 
@@ -39,7 +38,7 @@ Checklist of work still ahead. PRs that move any of these forward are welcome.
 
 ### Game streaming
 - [ ] Watch Discord Go Live / Activity streams (video decode + overlay)
-- [x] Outgoing Go Live in the separate streaming source branch (not packaged in the foreground prerelease)
+- [x] Share the PS5 screen to Discord Go Live (capture → encode → gateway)
 
 ### Security
 - [ ] Protect the on-console session token (encrypt `session.txt` or equivalent)
@@ -56,10 +55,6 @@ Checklist of work still ahead. PRs that move any of these forward are welcome.
 - [ ] Publish a CI ccache snapshot; keep the public repo in sync with the private app tree
 - [ ] Keep this roadmap and `docs/PARTY_DAEMON_BG_VOICE.md` accurate as background voice lands
 
-## Go Live troubleshooting
-
-For the separate diagnostics source branch, [the sender-report guide](docs/STREAM_DIAGNOSTICS.md) explains the Go Live checkpoints. The foreground prerelease does not generate Go Live reports.
-
 ## Screenshots
 
 <p align="center">
@@ -71,7 +66,7 @@ These are rendered from the app's own interface code with sample data (made-up u
 
 ## Install
 
-1. Download `PPSA99190.zip` from the **Foreground prerelease** on [GitHub Releases](https://github.com/DanBudszzz/pscord/releases). Back up the current app folder before replacing it; both editions have the same title ID.
+1. Download `PPSA99190.zip` from [desstannsoftware.com](https://desstannsoftware.com/#pscord) or from a [GitHub Release](https://github.com/desstannsoftware/pscord/releases).
 2. Extract it and copy the `PPSA99190` folder to `/data/homebrew/`.
 3. **PSCord** appears on the home screen, like the other apps in that folder.
 

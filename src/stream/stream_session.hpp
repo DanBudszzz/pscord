@@ -11,12 +11,15 @@
 // drives it (see dc/presence_gateway.hpp).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 
 namespace dc::stream
 {
+
+inline constexpr std::size_t kMaxEncodedFrameBytes = 1536 * 1024;
 
 enum class Source
 {
@@ -73,7 +76,7 @@ class Session
     static Session &instance();
 
     bool running() const;
-    bool start(const Target &target, const Options &options, std::uint64_t diagnostic_attempt = 0);
+    bool start(const Target &target, const Options &options);
     void stop();
     Status status() const;
 

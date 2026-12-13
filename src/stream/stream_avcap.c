@@ -6,10 +6,12 @@
 // geodox) for PSCord's background daemon.
 
 #include "stream_avcap.h"
+#include "health/sig_scan.h"
 #include "stream_log.h"
 
 #include <opus/opus.h>
 #include <ps5/kernel.h>
+#include <ps5/mdbg.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,17 +153,109 @@ static inline uint64_t get64(const uint8_t *p)
     return v;
 }
 
+static stream_avcap_profile_t g_profile;
+static stream_avcap_probe_info_t g_probe;
+
+static int verify_helper_prologue(pid_t me, intptr_t lib_base, uint32_t offset,
+                                  const uint8_t *expected, size_t expected_len)
+{
+    if (lib_base <= 0 || offset == 0)
+        return 0;
+    uint8_t bytes[16] = {0};
+    if (mdbg_copyout(me, lib_base + (intptr_t)offset, bytes, sizeof(bytes)) != 0)
+        return 0;
+    if (expected && expected_len > 0)
+    {
+        if (expected_len > sizeof(bytes))
+            return 0;
+        return hui_sig_verify_at(bytes, sizeof(bytes), 0, expected, NULL, expected_len);
+    }
+    /* Default sanity check when using built-in 13.60 offsets: verify standard
+     * Orbis x86-64 function entry prologue (push rbp; mov rbp,rsp or endbr64). */
+    static const uint8_t kPushRbp[4] = {0x55, 0x48, 0x89, 0xe5};
+    static const uint8_t kEndbr64[4] = {0xf3, 0x0f, 0x1e, 0xfa};
+    return hui_sig_verify_at(bytes, sizeof(bytes), 0, kPushRbp, NULL, sizeof(kPushRbp)) ||
+           hui_sig_verify_at(bytes, sizeof(bytes), 0, kEndbr64, NULL, sizeof(kEndbr64));
+}
+
+void stream_avcap_apply_profile(const stream_avcap_profile_t *prof)
+{
+    if (prof)
+        g_profile = *prof;
+    else
+        memset(&g_profile, 0, sizeof(g_profile));
+    g_av.loaded = 0;
+}
+
+void stream_avcap_get_probe_info(stream_avcap_probe_info_t *out)
+{
+    if (!out)
+        return;
+    if (!g_av.loaded)
+        (void)stream_avcap_global_init();
+    *out = g_probe;
+}
+
 int stream_avcap_global_init(void)
 {
     if (g_av.loaded)
         return 0;
 
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_av.QueryBuffers = NULL;
+    g_av.StreamBuffer = NULL;
+    g_av.lib_base = 0;
+
     uint32_t fw_raw = kernel_get_fw_version();
     uint32_t fw_hi = (fw_raw >> 16) & 0xffff;
-    g_av.needs_delta = (fw_hi >= 0x1340);
-    g_av.is_1360 = (fw_hi >= 0x1360);
-    slog("[avcap] fw=%#x is_1360=%d needs_delta=%d pid=%d\n", fw_raw, g_av.is_1360,
-         g_av.needs_delta, (int)getpid());
+    g_probe.fw_raw = fw_raw;
+
+    if (g_profile.configured)
+    {
+        g_av.needs_delta = g_profile.needs_delta;
+        g_av.is_1360 = g_profile.use_block_1360;
+        g_probe.video_supported = g_profile.allow_video;
+        g_probe.screen_supported = g_profile.allow_screen;
+        snprintf(g_probe.path_kind, sizeof(g_probe.path_kind), "%s",
+                 !g_profile.allow_video     ? "disabled"
+                 : g_profile.use_block_1360 ? "block_1360"
+                 : g_profile.needs_delta    ? "delta_1340"
+                                            : "base");
+    }
+    else
+    {
+        g_av.needs_delta = (fw_hi >= 0x1340 && fw_hi <= 0x1360);
+        g_av.is_1360 = (fw_hi == 0x1360);
+        if (fw_hi == 0x1160 || fw_hi == 0x1300 || fw_hi == 0x1320)
+        {
+            g_probe.video_supported = 1;
+            g_probe.screen_supported = 1;
+            snprintf(g_probe.path_kind, sizeof(g_probe.path_kind), "base");
+        }
+        else if (fw_hi == 0x1340 || fw_hi == 0x1342)
+        {
+            g_probe.video_supported = 1;
+            g_probe.screen_supported = 1;
+            snprintf(g_probe.path_kind, sizeof(g_probe.path_kind), "delta_1340");
+        }
+        else if (fw_hi == 0x1360)
+        {
+            g_probe.video_supported = 1;
+            g_probe.screen_supported = 0;
+            snprintf(g_probe.path_kind, sizeof(g_probe.path_kind), "block_1360");
+        }
+        else
+        {
+            g_probe.video_supported = 0;
+            g_probe.screen_supported = 0;
+            snprintf(g_probe.path_kind, sizeof(g_probe.path_kind), "unsupported");
+            snprintf(g_probe.detail, sizeof(g_probe.detail),
+                     "fw %#x unmapped; failing closed until signed profile arrives", fw_raw);
+        }
+    }
+
+    slog("[avcap] fw=%#x path=%s supported=%d pid=%d\n", fw_raw, g_probe.path_kind,
+         g_probe.video_supported, (int)getpid());
 
     int res = 0;
     pid_t me = getpid();
@@ -182,7 +276,30 @@ int stream_avcap_global_init(void)
     if (h < 0)
     {
         slog("[avcap] LoadStart libSceAvcap2.sprx failed: %#x\n", h);
+        g_probe.video_supported = 0;
+        snprintf(g_probe.detail, sizeof(g_probe.detail), "LoadStart libSceAvcap2 failed (%#x)", h);
         return -1;
+    }
+
+    uint32_t hm = 0;
+    if (kernel_dynlib_handle(me, "libSceAvcap2.sprx", &hm) == 0)
+        g_av.lib_base = kernel_dynlib_mapbase_addr(me, hm);
+    if (g_av.lib_base > 0)
+    {
+        uint8_t *sample = (uint8_t *)malloc(65536);
+        if (sample)
+        {
+            size_t got = 0;
+            for (size_t off = 0; off < 65536; off += 4096)
+            {
+                if (mdbg_copyout(me, g_av.lib_base + (intptr_t)off, sample + off, 4096) != 0)
+                    break;
+                got += 4096;
+            }
+            if (got > 0)
+                hui_health_sha256_prefix(sample, got, g_probe.avcap_hash);
+            free(sample);
+        }
     }
 
 #define R(field, nid)                                                                              \
@@ -192,6 +309,8 @@ int stream_avcap_global_init(void)
         if (!g_av.field)                                                                           \
         {                                                                                          \
             slog("[avcap] FAIL resolve %s (%s)\n", #field, nid);                                   \
+            g_probe.video_supported = 0;                                                           \
+            snprintf(g_probe.detail, sizeof(g_probe.detail), "missing NID %s", #field);            \
             return -1;                                                                             \
         }                                                                                          \
     } while (0)
@@ -214,30 +333,62 @@ int stream_avcap_global_init(void)
     R(RequestKeyFrame, "YaXDckFygvw");
 #undef R
 
-    /* Optional 13.60 entry points and the library base needed for its two internal helpers. */
+    /* Optional 13.60 entry points and guarded helper offsets verified before call. */
     g_av.EnableScanInEncode =
         (fn_enable_scan_t)kernel_dynlib_resolve(me, (uint32_t)h, "HrGLkn9o4MY");
     g_av.SetVideoBitrate = (fn_set_bitrate_t)kernel_dynlib_resolve(me, (uint32_t)h, "iy6ZcsdeoMk");
-    if (g_av.is_1360)
+    if (g_av.is_1360 && g_probe.video_supported)
     {
-        uint32_t hm = 0;
-        if (kernel_dynlib_handle(me, "libSceAvcap2.sprx", &hm) == 0)
-            g_av.lib_base = kernel_dynlib_mapbase_addr(me, hm);
-        if (g_av.lib_base > 0)
+        const int allow_builtin_1360 = (fw_hi == 0x1360);
+        const uint32_t q_off = (g_profile.configured && g_profile.query_buffers_off)
+                                   ? g_profile.query_buffers_off
+                                   : (allow_builtin_1360 ? AVCAP2_QUERY_BUFFERS : 0u);
+        const uint32_t s_off = (g_profile.configured && g_profile.stream_buffer_off)
+                                   ? g_profile.stream_buffer_off
+                                   : (allow_builtin_1360 ? AVCAP2_STREAM_BUFFER : 0u);
+        g_probe.qbuf_verified =
+            (q_off != 0)
+                ? verify_helper_prologue(me, g_av.lib_base, q_off,
+                                         g_profile.configured ? g_profile.query_prologue : NULL,
+                                         g_profile.configured ? g_profile.query_prologue_len : 0)
+                : 0;
+        g_probe.sbuf_verified =
+            (s_off != 0)
+                ? verify_helper_prologue(me, g_av.lib_base, s_off,
+                                         g_profile.configured ? g_profile.stream_prologue : NULL,
+                                         g_profile.configured ? g_profile.stream_prologue_len : 0)
+                : 0;
+        if (g_probe.qbuf_verified)
+            g_av.QueryBuffers = (fn_buf_query_t)(void *)(g_av.lib_base + q_off);
+        if (g_probe.sbuf_verified)
+            g_av.StreamBuffer = (fn_stream_buf_t)(void *)(g_av.lib_base + s_off);
+        if (!g_probe.qbuf_verified || !g_probe.sbuf_verified)
         {
-            g_av.QueryBuffers = (fn_buf_query_t)(void *)(g_av.lib_base + AVCAP2_QUERY_BUFFERS);
-            g_av.StreamBuffer = (fn_stream_buf_t)(void *)(g_av.lib_base + AVCAP2_STREAM_BUFFER);
+            g_probe.video_supported = 0;
+            snprintf(g_probe.detail, sizeof(g_probe.detail),
+                     "13.60 helper offsets missing or prologue failed (fw=%#x q=%d s=%d hash=%s)",
+                     fw_hi, g_probe.qbuf_verified, g_probe.sbuf_verified, g_probe.avcap_hash);
         }
-        slog("[avcap] 13.60 lib=%p scan=%p bitrate=%p qbuf=%p sbuf=%p\n", (void *)g_av.lib_base,
-             (void *)g_av.EnableScanInEncode, (void *)g_av.SetVideoBitrate,
-             (void *)g_av.QueryBuffers, (void *)g_av.StreamBuffer);
+        else
+        {
+            snprintf(g_probe.detail, sizeof(g_probe.detail), "13.60 helpers verified (hash=%s)",
+                     g_probe.avcap_hash);
+        }
+        slog("[avcap] 13.60 fw=%#x hash=%s lib=%p qbuf=%p(%d) sbuf=%p(%d)\n", fw_hi,
+             g_probe.avcap_hash, (void *)g_av.lib_base, (void *)g_av.QueryBuffers,
+             g_probe.qbuf_verified, (void *)g_av.StreamBuffer, g_probe.sbuf_verified);
+    }
+    else if (g_profile.configured && !g_profile.allow_video && g_probe.detail[0] == '\0')
+    {
+        snprintf(g_probe.detail, sizeof(g_probe.detail),
+                 "capture disabled by profile (fw=%#x hash=%s)", fw_hi, g_probe.avcap_hash);
     }
 
     if (!g_av.EnableScanInEncode)
         slog("[avcap] EnableScanInEncode not resolved (continuing)\n");
 
     g_av.loaded = 1;
-    slog("[avcap] resolved all libSceAvcap2 + ResourceArbitrator NIDs\n");
+    slog("[avcap] resolved libSceAvcap2 + ResourceArbitrator NIDs (hash=%s)\n", g_probe.avcap_hash);
     return 0;
 }
 
@@ -478,6 +629,12 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg)
 {
     if (!g_av.loaded && stream_avcap_global_init() != 0)
         return NULL;
+    if (!g_probe.video_supported)
+    {
+        slog("[avcap] refused open: %s\n",
+             g_probe.detail[0] ? g_probe.detail : "capture unsupported on this firmware");
+        return NULL;
+    }
 
     stream_avcap_t *c = calloc(1, sizeof(*c));
     if (!c)

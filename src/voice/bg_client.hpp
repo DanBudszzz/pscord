@@ -66,11 +66,29 @@ bool set_presence_yield(bool on, std::string *error);
 // One-line STATUS reply from the daemon, or empty on failure.
 std::string status_line();
 
+// Query daemon capability/health JSON via CAPS ("OK <json>" -> "<json>"), or "".
+std::string fetch_caps();
+
+// Ask the running daemon to reload /data/ps5discord/fw-profiles.json and re-probe.
+bool notify_profile_updated();
+
+// Push a signed fw-profiles-v1.json + sig_hex to the daemon over :9191.
+bool push_signed_profile(const std::string &json, const std::string &sig_hex);
+
+// Keep the daemon alive in the background with exponential backoff (max 3 restarts).
+void start_watchdog(const std::string &elf_path);
+
 // Daemon status when it owns the call, otherwise `local` (the in-app engine).
 Status live(const Status &local);
 
 // The daemon's speaker port is not on the TV mix. While the app runs, copy what
 // the daemon plays into ring (the app's main-port call stream). Call once.
 void start_relay(hui::audio::StreamRing *ring);
+
+// Stream this app's microphone to the daemon while it owns the call. A payload
+// has no application identity, so sceAudioInOpen is refused there; the app
+// captures instead. Stop it before the in-app engine opens the microphone.
+void start_mic_relay();
+void stop_mic_relay();
 
 } // namespace voice::bg

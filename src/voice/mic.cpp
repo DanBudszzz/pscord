@@ -5,6 +5,7 @@
 // Linked through tools/stubs/libSceAudioIn.c, as the SDK has no stub for it.
 
 #include "voice/mic.hpp"
+#include "voice/mic_relay.hpp"
 #include "i18n/i18n.hpp"
 
 #include <unistd.h>
@@ -40,6 +41,21 @@ Mic::~Mic()
 
 bool Mic::open(std::string &error)
 {
+    // The app relays its own capture when the daemon owns the call; a payload
+    // cannot open the microphone at all (no application identity).
+    if (MicRelay::instance().active())
+    {
+        relay_ = true;
+        handle_ = -1;
+        rate_ = MicRelay::instance().rate();
+        grain_ = 0;
+        // Speech captured before the voice connection existed is stale.
+        MicRelay::instance().reset();
+        std::printf("[voice] microphone from the app relay at %d Hz\n", rate_);
+        return true;
+    }
+    relay_ = false;
+
     int user = -1;
     sceUserServiceGetInitialUser(&user);
 
@@ -78,6 +94,13 @@ bool Mic::open(std::string &error)
 void Mic::close()
 {
     running_ = false;
+    if (relay_)
+    {
+        // Stop consuming but keep the feed attached: the app's socket may
+        // outlive this voice connection, and the next join should use it.
+        relay_ = false;
+        return;
+    }
     if (handle_ >= 0)
     {
         sceAudioInClose(handle_);
@@ -91,12 +114,21 @@ void Mic::close()
 
 int Mic::silent_state() const
 {
+    if (relay_)
+    {
+        // No local handle: the app already applied its own silent-state check.
+        return -1;
+    }
     // Weak: an import the console lacks resolves to null instead of crashing the call.
     return handle_ >= 0 && sceAudioInGetSilentState ? sceAudioInGetSilentState(handle_) : -1;
 }
 
 bool Mic::pop(std::vector<int16_t> &frame)
 {
+    if (relay_)
+    {
+        return MicRelay::instance().pop(size_t(frame_samples()), frame);
+    }
     std::lock_guard<std::mutex> hold(lock_);
     if (frames_.empty())
     {

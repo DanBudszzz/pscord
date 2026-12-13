@@ -1,22 +1,21 @@
-// ps5-discord - Mandatory over-the-air updates from desstannsoftware.com.
+// ps5-discord - Signed A/B OTA updates with automatic rollback.
 // Copyright (C) 2026 Desstann
 // SPDX-License-Identifier: MIT
 #include "update/updater.hpp"
 
-#include <openssl/evp.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <vector>
 
+#include "core/boot_guard.hpp"
+#include "core/save_file.hpp"
 #include "dc/net/http.hpp"
+#include "health/crypto_verify.hpp"
+#include "health/signing_key.hpp"
 #include "third_party/yyjson/yyjson.h"
+#include "update/bundle_installer.hpp"
 
 namespace update
 {
@@ -29,7 +28,6 @@ constexpr double kCheckWaitSeconds = 8.0;
 // Where the console keeps this app, as the files are seen from outside the
 // sandbox; /app0 is the same folder seen from inside, used when it is writable.
 constexpr const char *kInstallRoots[] = {"/data/homebrew/PPSA99190", "/app0"};
-constexpr const char *kNewSuffix = ".pscu-new";
 
 double now_seconds()
 {
@@ -49,61 +47,7 @@ bool valid_version(const std::string &v)
     return true;
 }
 
-std::string file_sha256(const std::string &path)
-{
-    std::FILE *file = std::fopen(path.c_str(), "rb");
-    if (!file)
-        return {};
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
-    std::vector<unsigned char> buf(1 << 16);
-    for (size_t n; (n = std::fread(buf.data(), 1, buf.size(), file)) > 0;)
-        EVP_DigestUpdate(ctx, buf.data(), n);
-    std::fclose(file);
-    unsigned char digest[32];
-    unsigned int len = 0;
-    EVP_DigestFinal_ex(ctx, digest, &len);
-    EVP_MD_CTX_free(ctx);
-    static const char *kHex = "0123456789abcdef";
-    std::string out;
-    for (unsigned int i = 0; i < len; ++i)
-    {
-        out += kHex[digest[i] >> 4];
-        out += kHex[digest[i] & 15];
-    }
-    return out;
-}
-
-bool make_parents(const std::string &path)
-{
-    for (size_t slash = path.find('/', 1); slash != std::string::npos;
-         slash = path.find('/', slash + 1))
-    {
-        const std::string dir = path.substr(0, slash);
-        if (mkdir(dir.c_str(), 0777) != 0 && errno != EEXIST)
-            return false;
-        chmod(dir.c_str(), 0777);
-    }
-    return true;
-}
-
-bool safe_path(const std::string &path)
-{
-    if (path.empty() || path[0] == '/' || path.find('\\') != std::string::npos)
-        return false;
-    size_t start = 0;
-    while (start <= path.size())
-    {
-        const size_t end = std::min(path.find('/', start), path.size());
-        const std::string part = path.substr(start, end - start);
-        if (part.empty() || part == "." || part == "..")
-            return false;
-        start = end + 1;
-    }
-    return true;
-}
-
-std::string install_root()
+std::string writable_install_root()
 {
     for (const char *root : kInstallRoots)
     {
@@ -118,15 +62,14 @@ std::string install_root()
     return {};
 }
 
-template <typename T> bool read_le(std::FILE *file, T &value)
+std::string existing_backup_root(std::string *previous_version)
 {
-    unsigned char bytes[sizeof(T)];
-    if (std::fread(bytes, 1, sizeof(T), file) != sizeof(T))
-        return false;
-    value = 0;
-    for (size_t i = 0; i < sizeof(T); ++i)
-        value |= T(bytes[i]) << (8 * i);
-    return true;
+    for (const char *root : kInstallRoots)
+    {
+        if (update::has_backup(root, previous_version))
+            return root;
+    }
+    return {};
 }
 
 } // namespace
@@ -148,6 +91,12 @@ Updater::~Updater()
         pthread_join(thread_, nullptr);
 }
 
+void Updater::set_boot_guard(hui::health::BootGuard *guard)
+{
+    std::lock_guard<std::mutex> hold(lock_);
+    boot_guard_ = guard;
+}
+
 void Updater::start(const std::string &current, const std::string &manifest_url,
                     const std::string &work_dir)
 {
@@ -164,6 +113,7 @@ void Updater::retry()
     {
         std::lock_guard<std::mutex> hold(lock_);
         status_ = Status{};
+        found_ = false;
         started_ = now_seconds();
     }
     pthread_attr_t attr;
@@ -182,6 +132,17 @@ void Updater::retry()
         set_phase(Phase::current);
 }
 
+void Updater::dismiss()
+{
+    std::lock_guard<std::mutex> hold(lock_);
+    if (status_.phase == Phase::failed)
+    {
+        found_ = false;
+        status_.phase = Phase::current;
+        status_.error.clear();
+    }
+}
+
 Status Updater::status() const
 {
     std::lock_guard<std::mutex> hold(lock_);
@@ -194,7 +155,7 @@ bool Updater::blocking() const
     switch (status_.phase)
     {
     case Phase::checking:
-        return now_seconds() - started_ < kCheckWaitSeconds;
+        return started_ > 0.0 && now_seconds() - started_ < kCheckWaitSeconds;
     case Phase::current:
         return false;
     case Phase::failed:
@@ -212,6 +173,34 @@ bool Updater::take_restart()
     return restart;
 }
 
+bool Updater::has_backup(std::string *previous_version) const
+{
+    return !existing_backup_root(previous_version).empty();
+}
+
+bool Updater::rollback_now(std::string *error)
+{
+    std::string root = writable_install_root();
+    if (root.empty() || !update::has_backup(root))
+        root = existing_backup_root(nullptr);
+    if (root.empty())
+    {
+        if (error)
+            *error = "no_writable_backup";
+        return false;
+    }
+    return update::rollback_install(root, error);
+}
+
+void Updater::prune_backups()
+{
+    for (const char *root : kInstallRoots)
+    {
+        if (update::has_backup(root))
+            update::prune_backups(root);
+    }
+}
+
 void Updater::set_phase(Phase phase, const std::string &error)
 {
     std::lock_guard<std::mutex> hold(lock_);
@@ -221,14 +210,15 @@ void Updater::set_phase(Phase phase, const std::string &error)
 
 void Updater::run()
 {
-    mkdir(work_dir_.c_str(), 0777);
+    hui::save::ensure_directory(work_dir_);
     const std::string bundle = work_dir_ + "/update.bin";
     std::remove(bundle.c_str());
 
     std::string url;
     std::string sha256;
+    std::string sig_hex;
     size_t size = 0;
-    if (!check(url, sha256, size))
+    if (!check(url, sha256, sig_hex, size))
         return;
 
     std::printf("[update] downloading %s\n", url.c_str());
@@ -246,7 +236,7 @@ void Updater::run()
         set_phase(Phase::failed, "The download failed. Check your internet connection.");
         return;
     }
-    if (file_sha256(bundle) != sha256)
+    if (hui::health::crypto::sha256_file(bundle) != sha256)
     {
         std::remove(bundle.c_str());
         std::printf("[update] checksum mismatch\n");
@@ -255,17 +245,25 @@ void Updater::run()
     }
 
     set_phase(Phase::installing);
-    const bool installed = install(bundle);
+    const bool installed = install(bundle, sha256, sig_hex);
     std::remove(bundle.c_str());
     if (!installed)
         return;
-    std::printf("[update] installed %s, restarting\n", status().version.c_str());
-    std::lock_guard<std::mutex> hold(lock_);
-    status_.phase = Phase::restarting;
-    restart_ = true;
+
+    std::string target_ver;
+    {
+        std::lock_guard<std::mutex> hold(lock_);
+        target_ver = status_.version;
+        if (boot_guard_)
+            boot_guard_->record_pending_update(target_ver, current_);
+        status_.phase = Phase::restarting;
+        restart_ = true;
+    }
+    std::printf("[update] installed %s, restarting\n", target_ver.c_str());
 }
 
-bool Updater::check(std::string &bundle_url, std::string &sha256, size_t &size)
+bool Updater::check(std::string &bundle_url, std::string &sha256, std::string &sig_hex,
+                    size_t &size)
 {
     const std::string path = work_dir_ + "/update.json";
     const dc::net::Response res = dc::net::download(manifest_url_, path);
@@ -290,11 +288,13 @@ bool Updater::check(std::string &bundle_url, std::string &sha256, size_t &size)
     const char *version = yyjson_get_str(yyjson_obj_get(root, "version"));
     const char *url = yyjson_get_str(yyjson_obj_get(root, "bundle"));
     const char *hash = yyjson_get_str(yyjson_obj_get(root, "sha256"));
+    const char *sig = yyjson_get_str(yyjson_obj_get(root, "sig"));
     const char *notes = yyjson_get_str(yyjson_obj_get(root, "notes"));
     size = size_t(yyjson_get_uint(yyjson_obj_get(root, "size")));
     const std::string latest = version ? version : "";
     bundle_url = url ? url : "";
     sha256 = hash ? hash : "";
+    sig_hex = sig ? sig : "";
     const std::string note_text = notes ? notes : "";
     yyjson_doc_free(doc);
 
@@ -305,93 +305,48 @@ bool Updater::check(std::string &bundle_url, std::string &sha256, size_t &size)
         set_phase(Phase::current);
         return false;
     }
-    std::lock_guard<std::mutex> hold(lock_);
-    found_ = true;
-    status_.version = latest;
-    status_.notes = note_text;
-    status_.total = size;
+    {
+        std::lock_guard<std::mutex> hold(lock_);
+        if (boot_guard_ && boot_guard_->is_blocklisted(latest))
+        {
+            std::printf("[update] skipping blocklisted version %s\n", latest.c_str());
+            status_.phase = Phase::current;
+            return false;
+        }
+        found_ = true;
+        status_.version = latest;
+        status_.notes = note_text;
+        status_.total = size;
+    }
     return true;
 }
 
-bool Updater::install(const std::string &bundle)
+bool Updater::install(const std::string &bundle, const std::string &sha256,
+                      const std::string &sig_hex)
 {
-    const std::string root = install_root();
+    const std::string root = writable_install_root();
     if (root.empty())
     {
         std::printf("[update] no writable install folder\n");
         set_phase(Phase::failed, "Could not write to the app folder.");
         return false;
     }
-    std::FILE *in = std::fopen(bundle.c_str(), "rb");
-    if (!in)
-    {
-        set_phase(Phase::failed, "Could not open the update file.");
-        return false;
-    }
-    char magic[sizeof(kBundleMagic)];
-    uint32_t count = 0;
-    bool ok = std::fread(magic, 1, sizeof(magic), in) == sizeof(magic) &&
-              std::memcmp(magic, kBundleMagic, sizeof(magic)) == 0 && read_le(in, count);
 
-    // Every file is written next to its old self first; only a complete set is swapped in.
-    std::vector<std::string> written;
-    std::vector<char> buf(1 << 16);
-    for (uint32_t i = 0; ok && i < count; ++i)
-    {
-        uint16_t path_len = 0;
-        uint64_t size = 0;
-        std::string rel;
-        ok = read_le(in, path_len) && path_len > 0;
-        if (ok)
-        {
-            rel.resize(path_len);
-            ok = std::fread(rel.data(), 1, path_len, in) == path_len && safe_path(rel) &&
-                 read_le(in, size);
-        }
-        if (!ok)
-            break;
-        const std::string target = root + "/" + rel + kNewSuffix;
-        std::FILE *out = make_parents(target) ? std::fopen(target.c_str(), "wb") : nullptr;
-        ok = out != nullptr;
-        if (ok)
-            written.push_back(root + "/" + rel);
-        while (ok && size > 0)
-        {
-            const size_t chunk = size_t(std::min<uint64_t>(size, buf.size()));
-            ok = std::fread(buf.data(), 1, chunk, in) == chunk &&
-                 std::fwrite(buf.data(), 1, chunk, out) == chunk;
-            size -= chunk;
-        }
-        if (out)
-            ok = std::fclose(out) == 0 && ok;
-        if (!ok)
-            std::printf("[update] cannot write %s\n", target.c_str());
-    }
-    std::fclose(in);
+    InstallOptions opts;
+    opts.expected_sha256 = sha256;
+    opts.expected_sig_hex = sig_hex;
+    opts.current_version = current_;
+    opts.target_version = status().version;
+    opts.pubkey = hui::health::kMaintainerEd25519PubKey;
+    // Transitional OTA policy: verify Ed25519 strictly when "sig" is supplied,
+    // allowing unsigned SHA-256 bundles for one transitional cycle.
+    opts.require_signature = false;
 
-    if (!ok)
+    const InstallResult res = install_bundle(bundle, root, opts);
+    if (!res.ok)
     {
-        for (const std::string &path : written)
-            std::remove((path + kNewSuffix).c_str());
-        set_phase(Phase::failed, "The update could not be installed.");
+        set_phase(Phase::failed, res.error);
         return false;
-    }
-    for (const std::string &path : written)
-    {
-        // The running eboot.bin can be replaced: the process keeps its own copy.
-        std::remove(path.c_str());
-        if (std::rename((path + kNewSuffix).c_str(), path.c_str()) != 0)
-        {
-            std::printf("[update] cannot replace %s\n", path.c_str());
-            set_phase(Phase::failed, "The update could not be installed.");
-            return false;
-        }
-        // The console only starts an app whose files are open to all; fopen
-        // would otherwise leave them without the execute bits.
-        if (chmod(path.c_str(), 0777) != 0)
-        {
-            std::printf("[update] cannot open up %s (errno %d)\n", path.c_str(), errno);
-        }
     }
     return true;
 }

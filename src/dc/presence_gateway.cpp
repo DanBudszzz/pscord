@@ -7,10 +7,8 @@
 #include "dc/net/websocket.hpp"
 #include "dc/presence.hpp"
 #include "dc/stream_policy.hpp"
+#include "dc/voice_protocol.hpp"
 #include "voice/engine.hpp"
-
-#include "stream/stream_diagnostics.hpp"
-#include "dc/stream_route.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +34,6 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 using json = nlohmann::json;
-namespace diag = dc::stream::diag;
 
 constexpr const char *kGateway = "wss://gateway.discord.gg/?v=9&encoding=json";
 constexpr const char *kUserAgent = "PSCord";
@@ -138,34 +135,9 @@ struct StreamState
     int preset = 0;
     unsigned viewers = 0;
     std::string gateway_error;
-    diag::Ticket trace = 0;
 };
 
 StreamState g_stream;
-
-// Both console and phone controls eventually set these knobs. Keep one report
-// through automatic retries; a fresh off -> on edge gets a new ticket/file.
-void sync_trace_locked()
-{
-    if (g_stream.auto_start || g_stream.want_start)
-    {
-        if (!g_stream.trace)
-            g_stream.trace = diag::journal().begin(
-                g_stream.options, !g_stream.channel_id.empty() && !g_stream.voice_session.empty(),
-                g_stream.auto_start);
-    }
-    else if (g_stream.trace)
-    {
-        diag::journal().end(g_stream.trace, diag::Stage::stopped);
-        g_stream.trace = 0;
-    }
-}
-
-diag::Ticket trace_ticket()
-{
-    std::lock_guard<std::mutex> hold(g_stream.mu);
-    return g_stream.trace;
-}
 std::mutex g_rejoin_mu;
 std::function<void(const VoiceRejoin &)> g_rejoin;
 
@@ -482,8 +454,32 @@ void directory_take_voice_state(const json &data)
     }
     const std::string guild_id = text_field(data, "guild_id");
     const std::string user_id = text_field(data, "user_id");
-    if (guild_id.empty() || user_id.empty())
+    if (user_id.empty())
     {
+        return;
+    }
+    const bool joined = data.contains("channel_id") && data["channel_id"].is_string();
+    const std::string channel = joined ? data["channel_id"].get<std::string>() : std::string();
+    if (guild_id.empty())
+    {
+        if (user_id == g_directory.self_id)
+        {
+            {
+                std::lock_guard<std::mutex> hold(g_self_mu);
+                g_self_flags.mute = data.value("self_mute", false);
+                g_self_flags.deaf = data.value("self_deaf", false);
+            }
+            if (channel.empty())
+            {
+                g_directory.current_channel.clear();
+                g_directory.current_guild.clear();
+            }
+            else
+            {
+                g_directory.current_guild.clear();
+                g_directory.current_channel = channel;
+            }
+        }
         return;
     }
     DirectoryState::Guild &guild = directory_guild(guild_id);
@@ -498,8 +494,6 @@ void directory_take_voice_state(const json &data)
         }
         g_directory.placement.erase(where);
     }
-    const bool joined = data.contains("channel_id") && data["channel_id"].is_string();
-    const std::string channel = joined ? data["channel_id"].get<std::string>() : std::string();
     if (!channel.empty())
     {
         directory_take_person(guild, user_id, data);
@@ -580,21 +574,27 @@ constexpr int kStreamRetryMaxS = 60;
 constexpr int kStreamRetryGiveUp = 3;
 constexpr int kVoiceClaimWaitS = 6;
 
-bool send_stream_create(net::WebSocket &ws, const std::string &guild, const std::string &channel)
+void send_stream_create(net::WebSocket &ws)
 {
+    std::string guild;
+    std::string channel;
+    {
+        std::lock_guard<std::mutex> hold(g_stream.mu);
+        guild = g_stream.guild_id;
+        channel = g_stream.channel_id;
+    }
     if (channel.empty())
     {
-        return false;
+        return;
     }
     const json frame = {{"op", 18},
                         {"d",
-                         {{"type", guild.empty() ? "call" : "guild"},
+                         {{"type", stream_create_type(guild)},
                           {"guild_id", guild.empty() ? json(nullptr) : json(guild)},
                           {"channel_id", channel},
                           {"preferred_region", nullptr}}}};
-    const bool sent = ws.send_text(frame.dump());
+    ws.send_text(frame.dump());
     std::printf("[presence] OP 18 STREAM_CREATE chan=%s\n", channel.c_str());
-    return sent;
 }
 
 void send_stream_stop(net::WebSocket &ws, const std::string &key)
@@ -642,7 +642,6 @@ bool run_session(const std::function<std::string()> &token_fn,
     net::WebSocket ws;
     if (!ws.connect(kGateway, {{"Origin", "https://discord.com"}, {"User-Agent", kUserAgent}}))
     {
-        diag::journal().mark(trace_ticket(), diag::Stage::gateway_failed);
         std::printf("[presence] gateway connect failed: %s\n", ws.error().c_str());
         return false;
     }
@@ -654,6 +653,7 @@ bool run_session(const std::function<std::string()> &token_fn,
     auto next_beat = Clock::now() + std::chrono::milliseconds(heartbeat_ms / 2);
     auto next_poll = Clock::time_point::max();
     auto next_app_check = Clock::now();
+    bool app_process_here = false;
     bool app_here = false;
     std::string sent_tid;
     std::int64_t last_send = 0;
@@ -661,9 +661,14 @@ bool run_session(const std::function<std::string()> &token_fn,
     // Go Live bookkeeping for this connection. The dispatches that fill these
     // arrive on this same thread, so only the shared knobs use g_stream.
     std::string self_id;
-    StreamRoute route;
+    std::string stream_key;
+    std::string rtc_server;
+    std::string rtc_channel;
+    std::string stream_endpoint;
+    std::string stream_token;
+    bool stream_created = false;
+    bool stream_have_server = false;
     bool stream_asked = false;
-    diag::Ticket claim_trace = 0, create_trace = 0;
     bool stream_paused = false;
     bool game_valid = false;
     auto stream_asked_at = Clock::now();
@@ -679,30 +684,10 @@ bool run_session(const std::function<std::string()> &token_fn,
     int stream_failures = 0;
     auto next_stream_retry = Clock::now();
 
-    auto retry_handshake = [&](diag::Ticket ticket, const std::string &explanation)
-    {
-        ++stream_failures;
-        const int shift = std::min(stream_failures - 1, 4);
-        next_stream_retry = Clock::now() + std::chrono::seconds(std::min(kStreamRetryMinS << shift,
-                                                                         kStreamRetryMaxS));
-        std::lock_guard<std::mutex> hold(g_stream.mu);
-        if (ticket != g_stream.trace || !ticket)
-            return;
-        g_stream.gateway_error = explanation;
-        if (stream_failures >= kStreamRetryGiveUp)
-        {
-            g_stream.auto_start = g_stream.want_start = false;
-            g_stream.gateway_error += ". Press Go Live to try again.";
-            diag::journal().end(ticket, diag::Stage::gave_up);
-            g_stream.trace = 0;
-        }
-    };
-
     // Leaving this connection ends the media session too: the stream key
     // belongs to it and a new session would need a fresh STREAM_CREATE.
     auto leave = [&]
     {
-        diag::journal().mark(create_trace ? create_trace : claim_trace, diag::Stage::gateway_end);
         dc::stream::Session::instance().set_game_running(false);
         if (dc::stream::Session::instance().running())
         {
@@ -751,16 +736,16 @@ bool run_session(const std::function<std::string()> &token_fn,
         // the stream check below, which owns that lifecycle.
         const bool invalidates_stream =
             command.kind == VoiceCommand::Kind::join || command.kind == VoiceCommand::Kind::leave;
-        if (invalidates_stream && !route.expected.empty())
+        if (invalidates_stream && (stream_created || stream_key.size()))
         {
             // The stream publishes to the channel the account is in. A move or
             // a leave invalidates it; keeping it would send video to a call the
             // player left.
-            send_stream_stop(ws, route.key);
+            send_stream_stop(ws, stream_key);
             dc::stream::Session::instance().stop();
+            stream_created = false;
             stream_asked = false;
-            route = {};
-            create_trace = 0;
+            stream_key.clear();
         }
         switch (command.kind)
         {
@@ -830,37 +815,37 @@ bool run_session(const std::function<std::string()> &token_fn,
     for (;;)
     {
         const auto now = Clock::now();
+        const bool was_here = app_here;
         if (now >= next_app_check)
         {
-            const bool was_here = app_here;
             // A yielded app is still running, but it has handed voice and
             // presence over: from this session's point of view it may as well
             // have closed.
-            const bool running = app_running();
-            app_here = running && !g_presence_yielded.load(std::memory_order_relaxed);
-            g_app_alive.store(running, std::memory_order_relaxed);
+            app_process_here = app_running();
+            g_app_alive.store(app_process_here, std::memory_order_relaxed);
             next_app_check = now + std::chrono::seconds(2);
-            g_app_present.store(app_here, std::memory_order_relaxed);
-            g_voice_owner.store(voice_claimed ? VoiceOwner::daemon
-                                : app_here    ? VoiceOwner::app
-                                              : VoiceOwner::nobody,
-                                std::memory_order_relaxed);
-            if (was_here && !app_here && have_pending_rejoin)
+        }
+        app_here = app_process_here && !g_presence_yielded.load(std::memory_order_relaxed);
+        g_app_present.store(app_here, std::memory_order_relaxed);
+        g_voice_owner.store(voice_claimed ? VoiceOwner::daemon
+                            : app_here    ? VoiceOwner::app
+                                          : VoiceOwner::nobody,
+                            std::memory_order_relaxed);
+        if (was_here && !app_here && have_pending_rejoin)
+        {
+            // The app just left, taking its voice session with it: hand the
+            // token this connection was given to the voice engine now.
+            std::function<void(const VoiceRejoin &)> handler;
             {
-                // The app just left, taking its voice session with it: hand the
-                // token this connection was given to the voice engine now.
-                std::function<void(const VoiceRejoin &)> handler;
-                {
-                    std::lock_guard<std::mutex> hold(g_rejoin_mu);
-                    handler = g_rejoin;
-                }
-                if (handler)
-                {
-                    handler(pending_rejoin);
-                    std::printf("[presence] voice rejoined after the app left\n");
-                }
-                have_pending_rejoin = false;
+                std::lock_guard<std::mutex> hold(g_rejoin_mu);
+                handler = g_rejoin;
             }
+            if (handler)
+            {
+                handler(pending_rejoin);
+                std::printf("[presence] voice rejoined after the app left\n");
+            }
+            have_pending_rejoin = false;
         }
         if ((app_here && !stream_wanted() && !directory_wanted()) || token_fn() != token)
         {
@@ -1019,21 +1004,14 @@ bool run_session(const std::function<std::string()> &token_fn,
                                              }
                                          });
                     }
-                    else if ((type == "STREAM_CREATE" || type == "STREAM_SERVER_UPDATE" ||
-                              type == "STREAM_UPDATE" || type == "STREAM_DELETE") &&
-                             !route.matches(text_field(d, "stream_key")))
-                    {
-                        // Other publishers in the channel have their own routes. In particular,
-                        // their server assignment or delete must not replace or stop our media.
-                        if (stream_asked)
-                            diag::journal().mark(create_trace, diag::Stage::other_stream);
-                    }
                     else if (type == "STREAM_CREATE")
                     {
-                        route.announce(text_field(d, "stream_key"), text_field(d, "rtc_server_id"),
-                                       text_field(d, "rtc_channel_id"));
-                        diag::journal().mark(create_trace, diag::Stage::created,
-                                             route.rtc_server.empty() ? 0 : 1);
+                        stream_key = d.value("stream_key", "");
+                        rtc_server = d.value("rtc_server_id", "");
+                        rtc_channel = d.value("rtc_channel_id", "");
+                        stream_created = !stream_key.empty();
+                        stream_failures = 0;
+                        next_stream_retry = Clock::now();
                         {
                             std::lock_guard<std::mutex> hold(g_stream.mu);
                             g_stream.gateway_error.clear();
@@ -1042,11 +1020,9 @@ bool run_session(const std::function<std::string()> &token_fn,
                         {
                             std::lock_guard<std::mutex> hold(g_stream.mu);
                             g_stream.viewers = unsigned(d["viewer_ids"].size());
-                            diag::journal().mark(create_trace, diag::Stage::viewers,
-                                                 int(g_stream.viewers));
                         }
                         std::printf("[presence] STREAM_CREATE rtc_channel=%s\n",
-                                    route.rtc_channel.c_str());
+                                    rtc_channel.c_str());
                     }
                     else if (type == "VOICE_SERVER_UPDATE")
                     {
@@ -1055,10 +1031,8 @@ bool run_session(const std::function<std::string()> &token_fn,
                         // background audio stays on the app's dead token.
                         const std::string endpoint = d.value("endpoint", "");
                         const std::string token = d.value("token", "");
-                        const std::string guild =
-                            d.contains("guild_id") && d["guild_id"].is_string()
-                                ? d["guild_id"].get<std::string>()
-                                : "";
+                        const std::string guild = text_field(d, "guild_id");
+                        const std::string channel = text_field(d, "channel_id");
                         std::string target_guild;
                         std::string target_channel;
                         {
@@ -1068,13 +1042,14 @@ bool run_session(const std::function<std::string()> &token_fn,
                         }
                         if ((voice_claimed || voice_claim_sent) && !endpoint.empty() &&
                             !token.empty() &&
-                            (guild.empty() || target_guild.empty() || guild == target_guild))
+                            voice_server_matches(target_guild, target_channel, guild, channel))
                         {
                             VoiceRejoin info;
                             info.endpoint = endpoint;
                             info.token = token;
                             info.session_id = gateway_session;
-                            info.server_id = target_guild;
+                            info.server_id = voice_identify_server_id(target_guild, target_channel);
+                            info.guild_id = target_guild;
                             info.channel_id = target_channel;
                             info.user_id = self_id;
                             std::function<void(const VoiceRejoin &)> handler;
@@ -1098,13 +1073,11 @@ bool run_session(const std::function<std::string()> &token_fn,
                     }
                     else if (type == "STREAM_SERVER_UPDATE")
                     {
-                        route.assign(text_field(d, "stream_key"), text_field(d, "endpoint"),
-                                     text_field(d, "token"));
-                        diag::journal().mark(create_trace, diag::Stage::assigned,
-                                             !route.endpoint.empty() && !route.token.empty() ? 1
-                                                                                             : 0);
+                        stream_endpoint = d.value("endpoint", "");
+                        stream_token = d.value("token", "");
+                        stream_have_server = !stream_endpoint.empty() && !stream_token.empty();
                         std::printf("[presence] STREAM_SERVER_UPDATE endpoint=%s\n",
-                                    route.endpoint.c_str());
+                                    stream_endpoint.c_str());
                     }
                     else if (type == "STREAM_UPDATE")
                     {
@@ -1112,22 +1085,16 @@ bool run_session(const std::function<std::string()> &token_fn,
                         {
                             std::lock_guard<std::mutex> hold(g_stream.mu);
                             g_stream.viewers = unsigned(d["viewer_ids"].size());
-                            diag::journal().mark(create_trace, diag::Stage::viewers,
-                                                 int(g_stream.viewers));
                         }
                     }
                     else if (type == "STREAM_DELETE")
                     {
                         const std::string reason = d.value("reason", std::string("?"));
-                        diag::journal().mark(create_trace, diag::Stage::rejected,
-                                             reason == "unauthorized"     ? 1
-                                             : reason == "user_requested" ? 2
-                                             : reason == "stream_ended"   ? 3
-                                                                          : 0);
                         std::printf("[presence] STREAM_DELETE (%s)\n", reason.c_str());
                         dc::stream::Session::instance().stop();
+                        stream_created = false;
                         stream_asked = false;
-                        route = {};
+                        stream_key.clear();
                         // Discord refused this request, so the claim that
                         // allowed it is gone too. Ask again with a fresh OP 4
                         // before the next OP 18: retrying on the same claim is
@@ -1135,11 +1102,28 @@ bool run_session(const std::function<std::string()> &token_fn,
                         voice_claimed = false;
                         voice_claim_sent = false;
                         voice_claim_at = Clock::now();
-                        retry_handshake(create_trace,
-                                        reason == "unauthorized"
-                                            ? "Discord refused the stream; joining voice again"
-                                            : "Stream rejected (" + reason + ")");
-                        create_trace = 0;
+                        {
+                            std::lock_guard<std::mutex> hold(g_stream.mu);
+                            g_stream.gateway_error =
+                                reason == "unauthorized"
+                                    ? "Discord refused the stream; joining voice again"
+                                    : "Stream rejected (" + reason + ")";
+                        }
+                        ++stream_failures;
+                        const int shift = std::min(stream_failures - 1, 4);
+                        const int delay = std::min(kStreamRetryMinS << shift, kStreamRetryMaxS);
+                        next_stream_retry = Clock::now() + std::chrono::seconds(delay);
+                        if (stream_failures >= kStreamRetryGiveUp)
+                        {
+                            {
+                                std::lock_guard<std::mutex> hold(g_stream.mu);
+                                g_stream.auto_start = false;
+                                g_stream.want_start = false;
+                            }
+                            std::printf("[presence] Go Live gave up after %d rejections; "
+                                        "press L2 to try again\n",
+                                        stream_failures);
+                        }
                     }
                     else if (type == "VOICE_STATE_UPDATE" && text_field(d, "user_id") != self_id)
                     {
@@ -1155,8 +1139,7 @@ bool run_session(const std::function<std::string()> &token_fn,
                             // sending video to a channel the user left.
                             std::printf("[presence] left voice, stopping Go Live\n");
                             dc::stream::Session::instance().stop();
-                            route = {};
-                            create_trace = 0;
+                            stream_created = false;
                             stream_asked = false;
                             voice_claimed = false;
                             voice_claim_sent = false;
@@ -1180,7 +1163,6 @@ bool run_session(const std::function<std::string()> &token_fn,
                                 // will now accept STREAM_CREATE on this socket.
                                 voice_claimed = true;
                                 voice_claim_sent = false;
-                                diag::journal().mark(claim_trace, diag::Stage::voice_claimed);
                                 std::printf("[presence] voice session claimed\n");
                             }
                         }
@@ -1202,20 +1184,16 @@ bool run_session(const std::function<std::string()> &token_fn,
             bool want = false;
             bool armed = false;
             bool requested = false;
-            diag::Ticket intent = 0;
             dc::stream::Options options;
             std::string guild;
             std::string channel;
-            std::string stream_user;
             {
                 std::lock_guard<std::mutex> hold(g_stream.mu);
                 armed = g_stream.auto_start;
                 requested = g_stream.want_start;
-                intent = g_stream.trace;
                 options = g_stream.options;
                 guild = g_stream.guild_id;
                 channel = g_stream.channel_id;
-                stream_user = self_id.empty() ? g_stream.user_id : self_id;
             }
             const bool running = dc::stream::Session::instance().running();
             // Whole-screen mode keeps a running stream alive after the game
@@ -1223,8 +1201,6 @@ bool run_session(const std::function<std::string()> &token_fn,
             // point of the mode, not an edge case.
             want = stream_should_run(armed, requested, game_valid,
                                      options.source == dc::stream::Source::screen);
-            if (intent && armed && !want && !game_valid)
-                diag::journal().mark(intent, diag::Stage::wait_game);
             if (!armed && !requested)
             {
                 // The user disarmed (or was disarmed after a rejection): the
@@ -1233,27 +1209,6 @@ bool run_session(const std::function<std::string()> &token_fn,
                 next_stream_retry = Clock::now();
             }
             const auto status = dc::stream::Session::instance().status();
-
-            if (running && status.phase == dc::stream::Phase::failed)
-            {
-                // A finished worker still owns a joinable thread. Retire it and
-                // its announcement so a manual retry can start a fresh sender.
-                send_stream_stop(ws, route.key);
-                dc::stream::Session::instance().stop();
-                route = {};
-                stream_asked = stream_paused = false;
-                std::lock_guard<std::mutex> hold(g_stream.mu);
-                if (g_stream.trace && g_stream.trace == create_trace)
-                {
-                    g_stream.auto_start = g_stream.want_start = false;
-                    g_stream.gateway_error =
-                        "Go Live media connection failed. See the Go Live report and retry.";
-                    diag::journal().end(create_trace, diag::Stage::media_failed);
-                    g_stream.trace = 0;
-                }
-                create_trace = 0;
-                continue;
-            }
 
             // Discord needs a voice state owned by this gateway session before
             // it accepts STREAM_CREATE. Claim it only when a stream is wanted.
@@ -1264,8 +1219,6 @@ bool run_session(const std::function<std::string()> &token_fn,
                     g_stream.gateway_error.clear();
                 }
                 send_voice_join(ws, guild, channel);
-                claim_trace = intent;
-                diag::journal().mark(claim_trace, diag::Stage::voice_requested);
                 voice_claim_sent = true;
                 voice_claim_at = Clock::now();
             }
@@ -1273,18 +1226,18 @@ bool run_session(const std::function<std::string()> &token_fn,
                      Clock::now() - voice_claim_at > std::chrono::seconds(kVoiceClaimWaitS))
             {
                 voice_claim_sent = false; // no VOICE_STATE_UPDATE yet; try again
-                diag::journal().mark(claim_trace, diag::Stage::voice_timeout);
                 std::printf("[presence] voice claim timed out, retrying\n");
             }
 
-            if (!want && (!route.expected.empty() || running))
+            if (!want && (stream_created || running))
             {
-                send_stream_stop(ws, route.key);
+                send_stream_stop(ws, stream_key);
                 dc::stream::Session::instance().stop();
+                stream_created = false;
+                stream_have_server = false;
                 stream_asked = false;
                 stream_paused = false;
-                route = {};
-                create_trace = 0;
+                stream_key.clear();
                 stream_failures = 0;
                 next_stream_retry = Clock::now();
                 {
@@ -1293,74 +1246,65 @@ bool run_session(const std::function<std::string()> &token_fn,
                 }
                 std::printf("[presence] Go Live stopped\n");
             }
-            else if (want && voice_claimed && !stream_asked && route.key.empty() && !running &&
-                     !channel.empty() && !stream_user.empty() && Clock::now() >= next_stream_retry)
+            else if (want && voice_claimed && !stream_asked && !stream_created && !running &&
+                     !channel.empty() && Clock::now() >= next_stream_retry)
             {
-                route.request(guild, channel, stream_user);
-                create_trace = intent;
-                if (claim_trace != intent)
-                    diag::journal().mark(intent, diag::Stage::voice_claimed);
-                diag::journal().mark(intent, diag::Stage::create_requested);
-                if (!send_stream_create(ws, guild, channel))
-                    diag::journal().mark(intent, diag::Stage::create_write_failed);
+                send_stream_create(ws);
                 stream_asked = true;
                 stream_asked_at = Clock::now();
             }
-            else if (stream_asked && !route.ready() && !running &&
+            else if (stream_asked && !stream_created && !running &&
                      status.phase != dc::stream::Phase::connecting &&
                      Clock::now() - stream_asked_at > std::chrono::seconds(kStreamStartTimeoutS))
             {
                 stream_asked = false; // Discord did not answer; try again later
-                // Missing halves: bit 0 = announcement/RTC server; bit 1 = media assignment.
-                const int missing = (route.rtc_server.empty() ? 1 : 0) |
-                                    (route.endpoint.empty() || route.token.empty() ? 2 : 0);
-                diag::journal().mark(create_trace, diag::Stage::create_timeout, missing);
-                // If only half of the handshake arrived, cancel that announcement before retrying.
-                send_stream_stop(ws, route.key);
-                retry_handshake(create_trace, "Discord did not finish assigning the stream");
-                route = {};
-                create_trace = 0;
+                next_stream_retry = Clock::now() + std::chrono::seconds(kStreamRetryMinS);
                 std::printf("[presence] Go Live start timed out, retrying\n");
             }
 
-            if (want && route.ready() && !running && !stream_user.empty() &&
+            std::string stream_user;
+            {
+                std::lock_guard<std::mutex> hold(g_stream.mu);
+                stream_user = g_stream.user_id;
+            }
+            if (want && stream_created && stream_have_server && !running &&
+                !(self_id.empty() && stream_user.empty()) &&
                 Clock::now() - last_stream_start >= std::chrono::seconds(kStreamStartTimeoutS))
             {
                 dc::stream::Target target;
-                target.endpoint = route.endpoint;
-                target.token = route.token;
-                target.server_id = route.rtc_server;
-                target.channel_id = route.rtc_channel;
-                target.user_id = stream_user;
+                target.endpoint = stream_endpoint;
+                target.token = stream_token;
+                target.server_id = rtc_server;
+                target.channel_id = rtc_channel;
+                target.user_id = self_id.empty() ? stream_user : self_id;
                 {
                     std::lock_guard<std::mutex> hold(g_stream.mu);
                     target.session_id = g_stream.voice_session;
                 }
                 last_stream_start = Clock::now();
-                if (dc::stream::Session::instance().start(target, options, create_trace))
+                if (dc::stream::Session::instance().start(target, options))
                 {
-                    stream_failures = 0;
                     std::printf("[presence] Go Live starting\n");
                     last_stream_ping = Clock::now();
                 }
             }
 
-            if (running && !route.key.empty() &&
+            if (running && !stream_key.empty() &&
                 Clock::now() - last_stream_ping >= std::chrono::seconds(kStreamPingS))
             {
-                ws.send_text(json{{"op", 21}, {"d", {{"stream_key", route.key}}}}.dump());
+                ws.send_text(json{{"op", 21}, {"d", {{"stream_key", stream_key}}}}.dump());
                 last_stream_ping = Clock::now();
             }
 
             // Mirror the media pause on the gateway so viewers see the card
             // paused while the player is on the Home screen.
-            if (running && !route.key.empty())
+            if (running && !stream_key.empty())
             {
                 const bool paused = status.phase == dc::stream::Phase::paused;
                 if (paused != stream_paused)
                 {
                     ws.send_text(
-                        json{{"op", 22}, {"d", {{"stream_key", route.key}, {"paused", paused}}}}
+                        json{{"op", 22}, {"d", {{"stream_key", stream_key}, {"paused", paused}}}}
                             .dump());
                     stream_paused = paused;
                 }
@@ -1437,7 +1381,6 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
         const std::string token = token_fn();
         if (token.empty())
         {
-            diag::journal().mark(trace_ticket(), diag::Stage::wait_auth);
             active_tid.clear();
             std::this_thread::sleep_for(std::chrono::seconds(5));
             continue;
@@ -1450,7 +1393,6 @@ void run(std::function<std::string()> token_fn, std::function<bool()> app_runnin
         // is nothing to publish, so stay idle and keep polling.
         if (!game.valid() && !stream_run_wanted(false) && !directory_wanted())
         {
-            diag::journal().mark(trace_ticket(), diag::Stage::wait_game);
             active_tid.clear();
             std::this_thread::sleep_for(std::chrono::milliseconds(kIdleMs));
             continue;
@@ -1533,14 +1475,12 @@ void request_stream(bool start)
 {
     std::lock_guard<std::mutex> hold(g_stream.mu);
     g_stream.want_start = start;
-    sync_trace_locked();
 }
 
 void set_stream_auto(bool on)
 {
     std::lock_guard<std::mutex> hold(g_stream.mu);
     g_stream.auto_start = on;
-    sync_trace_locked();
 }
 
 bool stream_auto()
@@ -1634,17 +1574,6 @@ bool request_stream_command(bool start)
 {
     if (g_app_alive.load(std::memory_order_relaxed))
     {
-        {
-            std::lock_guard<std::mutex> hold(g_stream.mu);
-            if (start && !g_stream.trace)
-                g_stream.trace = diag::journal().begin(
-                    g_stream.options,
-                    !g_stream.channel_id.empty() && !g_stream.voice_session.empty(), false);
-            if (start)
-                diag::journal().mark(g_stream.trace, diag::Stage::handoff);
-            else if (!g_stream.want_start && !g_stream.auto_start)
-                sync_trace_locked();
-        }
         VoiceCommand command;
         command.kind = VoiceCommand::Kind::stream;
         command.start = start;

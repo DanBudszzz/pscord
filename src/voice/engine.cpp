@@ -38,6 +38,7 @@
 #include "dc/net/dns.hpp"
 #include "dc/net/websocket.hpp"
 #include "voice/mic.hpp"
+#include "voice/mic_relay.hpp"
 
 extern "C" __attribute__((weak)) int sceSystemServiceGetStatus(void *status);
 
@@ -220,6 +221,7 @@ class Connection
             heartbeat();
             pump_udp();
             send_mic();
+            retry_mic();
             mix();
             keepalive();
             report_speaking();
@@ -615,6 +617,18 @@ class Connection
         }
         send_json({{"op", 5}, {"d", {{"speaking", 0}, {"delay", 0}, {"ssrc", ssrc_}}}});
 
+        mic_retry_deadline_ = Clock::now() + std::chrono::seconds(5);
+        open_mic();
+    }
+
+    // Opens the microphone and its encoder once. A later call retries when the
+    // app's relay appears after the voice session was already established.
+    void open_mic()
+    {
+        if (encoder_)
+        {
+            return;
+        }
         std::string error;
         if (mic_.open(error))
         {
@@ -631,6 +645,30 @@ class Connection
             }
         }
         owner_.set_mic(encoder_ != nullptr, error);
+    }
+
+    // The app may connect its microphone after JOIN, and the in-app engine may
+    // still be releasing it when the call changes hands. Retry at most once a
+    // second; hardware attempts stop after a short window, but a relay that
+    // appears later is always worth another try.
+    void retry_mic()
+    {
+        if (encoder_)
+        {
+            return;
+        }
+        const auto now = Clock::now();
+        const bool relayed = voice::MicRelay::instance().active();
+        if (!relayed && now >= mic_retry_deadline_)
+        {
+            return;
+        }
+        if (now < next_mic_try_)
+        {
+            return;
+        }
+        next_mic_try_ = now + std::chrono::seconds(1);
+        open_mic();
     }
 
     // Sends captured speech; a short silence and speaking 0 when it ends.
@@ -1004,6 +1042,8 @@ class Connection
     Clock::time_point next_keepalive_ = Clock::time_point::max();
     Clock::time_point next_report_{};
     Clock::time_point next_stats_{};
+    Clock::time_point next_mic_try_{};
+    Clock::time_point mic_retry_deadline_{};
     int stats_rx_ = 0;
     int stats_decoded_ = 0;
     int stats_mixed_ = 0;

@@ -48,6 +48,7 @@ struct VoiceRejoin
     std::string token;
     std::string session_id;
     std::string server_id;
+    std::string guild_id;
     std::string channel_id;
     std::string user_id;
 };

@@ -11,9 +11,7 @@
 
 extern "C"
 {
-#ifndef PSCORD_FOREGROUND_ONLY
     int sceKernelDebugOutText(int channel, const char *text);
-#endif
     int sceKernelUsleep(unsigned int microseconds);
     int sceSystemServiceHideSplashScreen(void);
     int sceSystemServiceLoadExec(const char *path, const char **arguments);
@@ -46,10 +44,7 @@ void log(const char *format, ...)
     line[used] = '\n';
     line[used + 1] = '\0';
     std::fputs(line, stdout);
-#ifndef PSCORD_FOREGROUND_ONLY
-    // The foreground edition already records stdout in the app log.
     sceKernelDebugOutText(0, line);
-#endif
 }
 
 bool hide_splash_screen()

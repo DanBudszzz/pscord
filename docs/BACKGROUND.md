@@ -27,7 +27,8 @@ gateway session and reports the game once the app is gone
 | Phone Go Live remote (`:9192`) | `src/gamebase/gamebase_api.cpp` | yes (daemon-owned) |
 | User-token handoff and storage | `AUTH` in `payload/bg-voice.cpp` | yes (token persisted for the daemon) |
 | Boot autostart through Payload Manager (opt-in) | `src/voice/autostart.cpp`, `tools/autostart.sh` | yes (starts without the app) |
-| Voice media (Opus, DAVE, mic, mix) | `src/voice/engine.cpp` | yes |
+| Voice media (Opus, DAVE, mix) | `src/voice/engine.cpp` | yes |
+| Microphone capture | the app, relayed by `src/voice/mic_relay.hpp` | no — see *The microphone* |
 | Channels, DMs, friends, the UI | `src/dc/client.cpp`, `src/concepts/` | **no** — dies with the app |
 
 The daemon starts at app launch (presence needs it before the first game) and
@@ -99,6 +100,26 @@ The app hands the call over when the player presses Go Live: it sends
 the daemon can create the stream on its own gateway and take the voice state
 without the player closing PSCord. `PRESENCE YIELD 0` gives the channel back
 when the stream stops. The app keeps relaying the daemon's call audio.
+
+## The microphone
+
+`sceAudioInOpen` checks the caller's application identity. The daemon is a
+payload, so every port is refused with `0x809b0081` even for the foreground
+user, while the same call from the app succeeds (the probe in
+`ps5/dcord/tools/audio-probe/` records both). Capture therefore stays with
+the title: while the app runs it opens the microphone and streams mono S16
+PCM as `MICIN <rate>` on the loopback control port. `MicRelay`
+(`src/voice/mic_relay.hpp`) feeds those frames to the daemon's Opus encoder,
+and the daemon retries the microphone for a moment after a join so a relay
+that attaches late still works. The app stops the relay before the in-app
+engine takes voice back.
+
+The limit is the title lifecycle. A game closes PSCord, the relay socket
+closes with it, and the call has no microphone even though the daemon keeps
+the connection. Closing that gap needs capture inside a process that survives
+a game launch (SceShellCore or ScePartyDaemon); `inject/mic_shim.c` and
+`payload/shellcore-hijack.c` are prototypes for that and are not part of the
+build.
 
 The capture source is selectable. **Game only** (the default) opens Avcap2's
 title surface; it ends with `0x81950009` when the Home menu takes focus, which
@@ -174,12 +195,12 @@ On the call screen:
   the call stops it and clears the arm.
 - **Triangle** leaves the call, which also ends the stream.
 
-The app talks to the daemon over `STREAM START|STOP|AUTO|SOURCE|PRESET` and
-`PRESENCE YIELD` (`src/voice/bg_protocol.hpp`, `kVersion` 6). `STATUS` carries
-`stream=`, `stream_armed=`, `stream_viewers=`, `stream_fps=`, `stream_kbps=`
-and `stream_dave=` for the call screen. The Streaming settings page offers the
-source and the four quality presets (720p30, 720p60, 1080p30, 1080p60); a
-change applies to the next start.
+The app talks to the daemon over `STREAM START|STOP|AUTO|SOURCE|PRESET`,
+`PRESENCE YIELD` and `MICIN <rate>` (`src/voice/bg_protocol.hpp`, `kVersion`
+7). `STATUS` carries `stream=`, `stream_armed=`, `stream_viewers=`,
+`stream_fps=`, `stream_kbps=` and `stream_dave=` for the call screen. The
+Streaming settings page offers the source and the four quality presets
+(720p30, 720p60, 1080p30, 1080p60); a change applies to the next start.
 
 The same controls are available without the app, from a phone on the LAN:
 `http://<PS5-IP>:9192/` serves a self-contained page backed by the daemon's

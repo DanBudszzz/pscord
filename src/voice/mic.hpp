@@ -43,6 +43,7 @@ class Mic
     int handle_ = -1;
     int rate_ = 0;
     int grain_ = 0;
+    bool relay_ = false;
     std::atomic<bool> running_{false};
     std::thread thread_;
     std::mutex lock_;
