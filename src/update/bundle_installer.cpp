@@ -56,13 +56,15 @@ bool make_parents(const std::string &path)
 
 bool file_exists(const std::string &path)
 {
-    struct stat st{};
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
     return ::stat(path.c_str(), &st) == 0;
 }
 
 bool file_size_bytes(const std::string &path, std::size_t *out)
 {
-    struct stat st{};
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
     if (::stat(path.c_str(), &st) != 0 || st.st_size < 0)
         return false;
     *out = static_cast<std::size_t>(st.st_size);

@@ -1048,8 +1048,7 @@ bool run_session(const std::function<std::string()> &token_fn,
                             info.endpoint = endpoint;
                             info.token = token;
                             info.session_id = gateway_session;
-                            info.server_id =
-                                voice_identify_server_id(target_guild, target_channel);
+                            info.server_id = voice_identify_server_id(target_guild, target_channel);
                             info.guild_id = target_guild;
                             info.channel_id = target_channel;
                             info.user_id = self_id;

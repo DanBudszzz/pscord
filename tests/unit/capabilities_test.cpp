@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,8 @@ namespace
 
 void remove_tree(const std::string &path)
 {
-    struct stat st{};
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
     if (::lstat(path.c_str(), &st) != 0)
         return;
     if (!S_ISDIR(st.st_mode))
