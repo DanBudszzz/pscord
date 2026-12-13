@@ -12,9 +12,12 @@ out=${1:-"$root/build/gamebase"}
 sdk=${PS5_PAYLOAD_SDK:-"$root/.deps/native/ps5-payload-sdk"}
 cc="$sdk/bin/prospero-clang"
 src="$root/src/gamebase/hermes_cave.c"
-ld=$(command -v ld.lld || true)
-objcopy=$(command -v llvm-objcopy || command -v objcopy || true)
-nm=$(command -v llvm-nm || command -v nm || true)
+ld=$(command -v ld.lld || command -v ld.lld-18 || true)
+if [[ -z $ld && -x $sdk/bin/prospero-lld ]]; then
+    ld="$sdk/bin/prospero-lld"
+fi
+objcopy=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || command -v objcopy || true)
+nm=$(command -v llvm-nm || command -v llvm-nm-18 || command -v nm || true)
 
 [[ -x $cc ]] || {
     echo "gamebase: prospero-clang not found at $cc (run make deps)" >&2
@@ -33,7 +36,7 @@ bin="$out/hermes_cave.bin"
 if [[ -n $ld ]]; then
     "$ld" -T "$root/src/gamebase/cave.ld" -nostdlib -e 0 "$obj" -o "$elf"
 else
-    "$cc" -nostdlib -Wl,-T,"$root/src/gamebase/cave.ld" "$obj" -o "$elf"
+    "$cc" -nostdlib -nostartfiles -Wl,-T,"$root/src/gamebase/cave.ld" -Wl,-e,0 "$obj" -o "$elf"
 fi
 
 if [[ -n $objcopy ]]; then

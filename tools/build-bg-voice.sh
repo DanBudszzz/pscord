@@ -22,7 +22,11 @@ rm -rf "$build"
 mkdir -p "$build" "$(dirname "$out")"
 bash "$root/tools/build-gamebase-cave.sh" "$root/build/gamebase"
 
-stub_cc=${PS5_CLANG:-clang}
+stub_cc=${PS5_CLANG:-$(command -v clang-18 || command -v clang || true)}
+[[ -n $stub_cc ]] || {
+    echo "bg-voice: clang-18 or clang is required for import stubs" >&2
+    exit 1
+}
 "$stub_cc" --target=x86_64-pc-freebsd -fPIC -shared -nostdlib -fuse-ld=lld \
     -Wl,-soname,libSceAudioIn.sprx -o "$build/libSceAudioIn.so" \
     "$root/tools/stubs/libSceAudioIn.c"
