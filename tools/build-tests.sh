@@ -59,7 +59,7 @@ for source in "${sources[@]}"; do
     objects+=("$object")
 done
 ninja_inputs=("${objects[@]}" "$cxx")
-# Host unit tests link system zlib for src/pkg PFSC (console builds use .deps zlib).
+# Host unit tests link system zlib (src/pkg PFSC) and OpenSSL libcrypto (src/health).
 ninja_edge LINK "$build/unit_tests" "$cxx" "${flags[@]}" -pthread "${sanitizers[@]}" \
-    "${objects[@]}" "${ldflags[@]}" -lm -lz -o "$build/unit_tests"
+    "${objects[@]}" "${ldflags[@]}" -lm -lz -lcrypto -o "$build/unit_tests"
 ninja_run
