@@ -11,12 +11,15 @@
 // drives it (see dc/presence_gateway.hpp).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 
 namespace dc::stream
 {
+
+inline constexpr std::size_t kMaxEncodedFrameBytes = 1536 * 1024;
 
 enum class Source
 {
